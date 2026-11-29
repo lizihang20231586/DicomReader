@@ -1,0 +1,46 @@
+# Python 虚拟环境与缓存
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# 本地个人配置（可能含本机路径与推理服务 Token，切勿上传；仅保留 config.example.json）
+config.json
+
+# 运行日志、测量记录、导出文件与本地影像目录（严禁上传患者隐私 PHI）
+outputs/
+workspace_data/
+_spinodyne_cache/
+*.dcm
+*.dicom
+*.nrrd
+*.seg.nrrd
+*.npy
+*.xlsx
+*.csv
+*.log
+
+# 本地开发备份、逆向工程与大体积工具目录
+_backup_*/
+reverse_eng/
+tools/
+bridge/
+
+# 本地全库排查脚本、内部旧说明与依赖真实患者路径的验证脚本（仅保留纯合成数据的自动化回归测试）
+/使用说明.md
+tests/diagnose_*.py
+tests/repair_scan*
+tests/non_lumbar_exams.txt
+tests/smoke_test.py
+tests/test_export_roundtrip.py
+tests/test_mcp_client.py
+tests/validate_*.py
+
+# 系统与编辑器文件
+.DS_Store
+Thumbs.db
+*.lnk
+.vscode/
+.idea/

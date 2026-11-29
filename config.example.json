@@ -1,0 +1,7 @@
+{
+  "data_root": "D:\\YourData\\Lumbar_MRI_DICOM",
+  "export_root": "D:\\YourData\\DicomReader_Exports",
+  "measurement_root": "D:\\YourData\\DicomReader_Measurements",
+  "legacy_measurement_root": "D:\\YourData\\Legacy_Slicer_Measurements",
+  "dhv_logic": "./dhv_logic"
+}
