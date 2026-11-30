@@ -357,9 +357,9 @@ def spinodyne_status() -> str:
 
 
 @server.tool()
-def spinodyne_infer(exam_folder: str, force: bool = False) -> str:
+def spinodyne_infer(exam_folder: str, force: bool = False, dhi_method: str = "") -> str:
     """对某次检查的最佳原始矢状位 T2 调用服务器 Spinodyne 推理（结果存入独立 AI 缓存，不修改医生测量表）。
-    exam_folder 支持部分匹配，如 R0105 或 张三。"""
+    exam_folder 支持部分匹配，如 R0105 或 张三；dhi_method 可选 original 或 four_corner。"""
     from spine_reader import load_series
     from spine_reader.spinodyne import SpinodyneCache, SpinodyneClient
 
@@ -375,7 +375,9 @@ def spinodyne_infer(exam_folder: str, force: bool = False) -> str:
         cached = None if force else cache.get(vol)
         from_cache = cached is not None
         if cached is None:
-            cached = SpinodyneClient().run_volume(vol, cache=cache)
+            cached = SpinodyneClient(dhi_method=dhi_method or None).run_volume(
+                vol, cache=cache, dhi_method=dhi_method or None,
+            )
         return _json({
             "检查": exam["exam_folder"],
             "命中缓存": from_cache,

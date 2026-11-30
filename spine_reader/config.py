@@ -113,11 +113,22 @@ def save_measurement_location(root: Path, previous_roots: Iterable[Path]) -> tup
     return history
 
 
+VALID_DHI_METHODS = ("original", "four_corner")
+
+
+def _normalize_dhi_method(value) -> str:
+    cleaned = str(value or "").strip().lower()
+    return cleaned if cleaned in VALID_DHI_METHODS else "original"
+
+
 def spinodyne_settings() -> dict:
     """读取 Spinodyne 推理服务连接设置（env 优先于 config.json）。"""
     settings = _load_overrides()
     raw = settings.get("spinodyne")
     cfg = dict(raw) if isinstance(raw, dict) else {}
+    dhi_method = _normalize_dhi_method(
+        os.environ.get("SPINODYNE_DHI_METHOD") or cfg.get("dhi_method") or "original"
+    )
     return {
         "base_url": str(
             os.environ.get("SPINODYNE_URL")
@@ -129,28 +140,39 @@ def spinodyne_settings() -> dict:
         "cache_root": str(
             cfg.get("cache_root") or (MEASUREMENT_ROOT / "_spinodyne_cache")
         ),
+        "dhi_method": dhi_method,
     }
 
 
 def save_spinodyne_settings(
     *,
-    base_url: str,
-    token: str,
-    timeout_sec: int = 900,
+    base_url: str | None = None,
+    token: str | None = None,
+    timeout_sec: int | None = None,
     cache_root: str | Path | None = None,
+    dhi_method: str | None = None,
 ) -> dict:
     settings = _read_overrides()
     current = settings.get("spinodyne")
     cfg = dict(current) if isinstance(current, dict) else {}
-    cfg["base_url"] = base_url.strip().rstrip("/") or "http://127.0.0.1:25025"
-    cfg["token"] = token.strip()
-    cfg["timeout_sec"] = max(30, int(timeout_sec))
+    if base_url is not None:
+        cfg["base_url"] = base_url.strip().rstrip("/") or "http://127.0.0.1:25025"
+    elif "base_url" not in cfg:
+        cfg["base_url"] = "http://127.0.0.1:25025"
+    if token is not None:
+        cfg["token"] = token.strip()
+    if timeout_sec is not None:
+        cfg["timeout_sec"] = max(30, int(timeout_sec))
+    elif "timeout_sec" not in cfg:
+        cfg["timeout_sec"] = 900
     if cache_root is not None:
         cleaned = str(cache_root).strip()
         if cleaned:
             cfg["cache_root"] = str(Path(cleaned))
         else:
             cfg.pop("cache_root", None)
+    if dhi_method is not None:
+        cfg["dhi_method"] = _normalize_dhi_method(dhi_method)
     settings["spinodyne"] = cfg
     with TemporaryDirectory(prefix=".config-", dir=_CONFIG_FILE.parent) as temporary:
         staged = Path(temporary) / _CONFIG_FILE.name
@@ -214,7 +236,7 @@ def save_training_dataset_settings(
 __all__ = [
     "READER_DIR", "PROJECT_ROOT", "DATA_ROOT", "EXPORT_ROOT",
     "MEASUREMENT_ROOT", "LEGACY_MEASUREMENT_ROOT", "TRAINING_DATASET_ROOT",
-    "DHV_LOGIC", "DICOM_CATALOG_PATH",
+    "DHV_LOGIC", "DICOM_CATALOG_PATH", "VALID_DHI_METHODS",
     "measurement_locations", "save_measurement_location",
     "spinodyne_settings", "save_spinodyne_settings",
     "training_dataset_settings", "save_training_dataset_settings",

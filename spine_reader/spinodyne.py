@@ -29,7 +29,7 @@ import zipfile
 import numpy as np
 import SimpleITK as sitk
 
-from .config import spinodyne_settings
+from .config import VALID_DHI_METHODS, spinodyne_settings
 from .exam_series import is_original_sagittal_t2
 from .load import SeriesVolume, sitk_image
 from .measurements import measure_mask
@@ -45,11 +45,12 @@ DISC_LABEL_TO_LEVEL = {
 }
 LEVEL_TO_DISC_LABEL = {v: k for k, v in DISC_LABEL_TO_LEVEL.items()}
 LEVEL_ALIASES = {
-    "L1/L2": "L1/2", "L1_2": "L1/2", "L1-2": "L1/2",
-    "L2/L3": "L2/3", "L2_3": "L2/3", "L2-3": "L2/3",
-    "L3/L4": "L3/4", "L3_4": "L3/4", "L3-4": "L3/4",
-    "L4/L5": "L4/5", "L4_5": "L4/5", "L4-5": "L4/5",
-    "L5/S": "L5/S1", "L5/S1": "L5/S1", "L5_S1": "L5/S1", "L5-S1": "L5/S1",
+    "L1/L2": "L1/2", "L1_L2": "L1/2", "L1-L2": "L1/2", "L1_2": "L1/2", "L1-2": "L1/2",
+    "L2/L3": "L2/3", "L2_L3": "L2/3", "L2-L3": "L2/3", "L2_3": "L2/3", "L2-3": "L2/3",
+    "L3/L4": "L3/4", "L3_L4": "L3/4", "L3-L4": "L3/4", "L3_4": "L3/4", "L3-4": "L3/4",
+    "L4/L5": "L4/5", "L4_L5": "L4/5", "L4-L5": "L4/5", "L4_5": "L4/5", "L4-5": "L4/5",
+    "L5/S": "L5/S1", "L5_S": "L5/S1", "L5-S": "L5/S1",
+    "L5/S1": "L5/S1", "L5_S1": "L5/S1", "L5-S1": "L5/S1",
     "T12/L1": "T12/L1", "T12_L1": "T12/L1", "T12-L1": "T12/L1",
 }
 
@@ -57,9 +58,34 @@ AI_SUMMARY_FIELDS = [
     "cached_at", "series_hash", "patient_id", "study_date", "series_uid",
     "detected_levels", "primary_level", "primary_prob",
     "ai_total_volume_mm3", "ai_l45_volume_mm3", "ai_l5s1_volume_mm3",
+    "l45_dhi_original", "l45_dhi_four_corner",
+    "l5s1_dhi_original", "l5s1_dhi_four_corner",
     "ll_deg", "ss_deg", "lsa_deg", "pd_mm", "pa_mm2", "par", "plr",
     "device", "elapsed_sec", "source",
 ]
+
+
+def extract_disc_dhi(dm: dict | None) -> dict:
+    """从 report.json 的单个 discs[].dm 字典中提取原始 DHI 与四角点法 DHI（兼容旧缓存）。"""
+    dm = dm or {}
+    detail = dm.get("dhi_four_corner_detail")
+    if not isinstance(detail, dict):
+        detail = {}
+    active = str(dm.get("dhi_method_active") or "").strip().lower()
+    raw_dhi = dm.get("dhi")
+    dhi_orig = dm.get("dhi_original")
+    if dhi_orig is None and active != "four_corner":
+        dhi_orig = raw_dhi
+    dhi_4pt = dm.get("dhi_four_corner")
+    if dhi_4pt is None and isinstance(detail.get("dhi"), (int, float)):
+        dhi_4pt = detail.get("dhi")
+    return {
+        "dhi": raw_dhi,
+        "dhi_original": dhi_orig,
+        "dhi_four_corner": dhi_4pt,
+        "dhi_method_active": active or "original",
+        "detail": detail,
+    }
 
 
 def normalize_level(text: str) -> str:
@@ -560,6 +586,14 @@ class SpinodyneCache:
         rows_by_hash = self._read_ai_summary_csv()
         gm = (report or {}).get("global_metrics") or {}
         lv = meta.get("ai_level_volumes_mm3") or {}
+        disc_by_lvl: dict[str, dict] = {}
+        for entry in (report or {}).get("discs") or []:
+            if isinstance(entry, dict):
+                lvl_key = normalize_level(str(entry.get("level") or entry.get("name") or ""))
+                if lvl_key:
+                    disc_by_lvl[lvl_key] = extract_disc_dhi(entry.get("dm"))
+        l45_dhi = disc_by_lvl.get("L4/5") or {}
+        l5s1_dhi = disc_by_lvl.get("L5/S1") or {}
         rows_by_hash[meta["series_hash"]] = {
             "cached_at": meta.get("cached_at", ""),
             "series_hash": meta.get("series_hash", ""),
@@ -574,6 +608,10 @@ class SpinodyneCache:
             "ai_total_volume_mm3": meta.get("ai_total_volume_mm3", ""),
             "ai_l45_volume_mm3": lv.get("L4/5", ""),
             "ai_l5s1_volume_mm3": lv.get("L5/S1", ""),
+            "l45_dhi_original": l45_dhi.get("dhi_original", "") if l45_dhi.get("dhi_original") is not None else "",
+            "l45_dhi_four_corner": l45_dhi.get("dhi_four_corner", "") if l45_dhi.get("dhi_four_corner") is not None else "",
+            "l5s1_dhi_original": l5s1_dhi.get("dhi_original", "") if l5s1_dhi.get("dhi_original") is not None else "",
+            "l5s1_dhi_four_corner": l5s1_dhi.get("dhi_four_corner", "") if l5s1_dhi.get("dhi_four_corner") is not None else "",
             "ll_deg": gm.get("ll_deg", ""),
             "ss_deg": gm.get("ss_deg", ""),
             "lsa_deg": gm.get("lsa_deg", ""),
@@ -596,11 +634,14 @@ class SpinodyneClient:
         base_url: str | None = None,
         token: str | None = None,
         timeout_sec: int | None = None,
+        dhi_method: str | None = None,
     ):
         cfg = spinodyne_settings()
         self.base_url = (base_url if base_url is not None else cfg["base_url"]).rstrip("/")
         self.token = token if token is not None else cfg["token"]
         self.timeout_sec = int(timeout_sec if timeout_sec is not None else cfg["timeout_sec"])
+        raw_method = str(dhi_method if dhi_method is not None else cfg.get("dhi_method", "original")).strip().lower()
+        self.dhi_method = raw_method if raw_method in VALID_DHI_METHODS else "original"
 
     def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         headers = {"Accept": "application/json"}
@@ -648,11 +689,17 @@ class SpinodyneClient:
     def health(self) -> dict:
         return self._request_json("GET", "/health", timeout=8)
 
-    def submit_nifti(self, nii_path: Path, *, case_id: str = "scan") -> dict:
+    def submit_nifti(self, nii_path: Path, *, case_id: str = "scan", dhi_method: str | None = None) -> dict:
+        method = str(dhi_method or self.dhi_method or "original").strip().lower()
+        if method not in VALID_DHI_METHODS:
+            method = "original"
         boundary = f"----DicomReaderSpinodyne{uuid4().hex}"
         file_bytes = Path(nii_path).read_bytes()
         filename = f"{case_id}.nii.gz"
         parts = [
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="dhi_method"\r\n\r\n'
+            f"{method}\r\n".encode("utf-8"),
             f"--{boundary}\r\n"
             f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
             f"Content-Type: application/gzip\r\n\r\n".encode("utf-8"),
@@ -679,6 +726,7 @@ class SpinodyneClient:
         vol: SeriesVolume,
         *,
         cache: SpinodyneCache | None = None,
+        dhi_method: str | None = None,
         progress_callback: Callable[[str], None] | None = None,
         should_cancel: Callable[[], bool] | None = None,
         poll_interval: float = 3.0,
@@ -701,7 +749,7 @@ class SpinodyneClient:
             if is_cancelled():
                 raise InterruptedError("已取消推理")
             report_progress("正在通过 SSH 隧道上传影像…")
-            submitted = self.submit_nifti(nii_path, case_id=case_id)
+            submitted = self.submit_nifti(nii_path, case_id=case_id, dhi_method=dhi_method)
 
         job_id = submitted["job_id"]
         started = time.monotonic()

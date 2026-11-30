@@ -6,10 +6,10 @@ from pathlib import Path
 
 from app.privacy import PrivacyLabel
 
-from PySide6.QtCore import Qt, QThread, QUrl, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
-    QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QLabel,
+    QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QLabel,
     QLineEdit, QMessageBox, QPushButton, QSizePolicy, QSpinBox, QSplitter, QTableWidget,
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
@@ -18,7 +18,7 @@ from spine_reader.config import save_spinodyne_settings, spinodyne_settings
 from spine_reader.exam_series import is_original_sagittal_t2
 from spine_reader.load import load_series
 from spine_reader.spinodyne import (
-    SpinodyneCache, SpinodyneCachedResult, SpinodyneClient,
+    SpinodyneCache, SpinodyneCachedResult, SpinodyneClient, extract_disc_dhi,
 )
 
 
@@ -147,9 +147,20 @@ class SpinodyneSettingsDialog(QDialog):
         cache_row_layout.addWidget(self.cache_edit, 1)
         cache_row_layout.addWidget(cache_browse)
 
+        self.dhi_combo = QComboBox()
+        self.dhi_combo.addItem("原始算法：DH / 上下椎体均高", "original")
+        self.dhi_combo.addItem("骨性四角点法：(a + c) / (n + o)", "four_corner")
+        dhi_idx = self.dhi_combo.findData(cfg.get("dhi_method", "original"))
+        self.dhi_combo.setCurrentIndex(max(0, dhi_idx))
+        self.dhi_combo.setToolTip(
+            "选择椎间盘高度指数 (DHI) 的默认计算方式。\n"
+            "服务器会同时计算并保存两种算法结果，你在「AI 指标」窗口中也可随时无损切换对比。"
+        )
+
         form.addRow("服务地址", self.url_edit)
         form.addRow("访问 Token", self.token_edit)
         form.addRow("AI 结果目录", cache_row)
+        form.addRow("默认 DHI 算法", self.dhi_combo)
         form.addRow("超时上限", self.timeout_spin)
         layout.addLayout(form)
 
@@ -206,6 +217,7 @@ class SpinodyneSettingsDialog(QDialog):
                 token=self.token_edit.text().strip(),
                 timeout_sec=self.timeout_spin.value(),
                 cache_root=cache_dir,
+                dhi_method=self.dhi_combo.currentData() or "original",
             )
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "保存失败", str(exc))
@@ -219,6 +231,14 @@ def _fmt(val, suffix: str = "") -> str:
     if isinstance(val, float):
         return f"{val:.2f}{suffix}"
     return f"{val}{suffix}"
+
+
+def _fmt_dhi(val) -> str:
+    if val is None or val == "":
+        return "—"
+    if isinstance(val, (int, float)):
+        return f"{float(val):.4f}"
+    return str(val)
 
 
 def _make_table(headers: list[str], rows: list[list[str]]) -> QTableWidget:
@@ -365,14 +385,40 @@ class SpinodyneMetricsDialog(QDialog):
         self.setWindowFlags(self.windowFlags() | Qt.Window)
         self.setModal(False)
         self.setWindowTitle("Spinodyne AI 原始结果与单指标标注线")
-        self.resize(1060, 620)
+        self.resize(1100, 640)
         self._cached = cached
         self._root_layout = QVBoxLayout(self)
         self._root_layout.setContentsMargins(14, 12, 14, 12)
         self._root_layout.setSpacing(8)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(12)
         self._summary_label = PrivacyLabel()
         self._summary_label.setWordWrap(True)
-        self._root_layout.addWidget(self._summary_label)
+        top_row.addWidget(self._summary_label, 1)
+
+        dhi_box = QHBoxLayout()
+        dhi_box.setSpacing(6)
+        dhi_label = QLabel("DHI 公式：")
+        dhi_label.setProperty("role", "section")
+        self.dhi_mode_combo = QComboBox()
+        self.dhi_mode_combo.addItem("原始算法：DH / 均高", "original")
+        self.dhi_mode_combo.addItem("四角点法：(a+c)/(n+o)", "four_corner")
+        self.dhi_mode_combo.addItem("双算法并列对比", "both")
+        init_method = spinodyne_settings().get("dhi_method", "original")
+        with QSignalBlocker(self.dhi_mode_combo):
+            self.dhi_mode_combo.setCurrentIndex(max(0, self.dhi_mode_combo.findData(init_method)))
+        self.dhi_mode_combo.setToolTip(
+            "即时切换椎间盘高度指数 (DHI) 的计算与展示方式：\n"
+            "• 原始算法：DHI = DH / mean(上位椎体均高, 下位椎体均高)\n"
+            "• 四角点法：DHI = (a + c) / (n + o)，其中 a=前缘高, c=后缘高, n=上位下终板深, o=下位上终板深\n"
+            "• 双算法并列对比：同一表格并列展示两种 DHI"
+        )
+        self.dhi_mode_combo.currentIndexChanged.connect(self._on_dhi_mode_changed)
+        dhi_box.addWidget(dhi_label)
+        dhi_box.addWidget(self.dhi_mode_combo)
+        top_row.addLayout(dhi_box)
+        self._root_layout.addLayout(top_row)
 
         self._splitter = QSplitter(Qt.Horizontal, self)
         self._tabs = QTabWidget(self._splitter)
@@ -381,7 +427,7 @@ class SpinodyneMetricsDialog(QDialog):
         self._splitter.addWidget(self._preview)
         self._splitter.setStretchFactor(0, 5)
         self._splitter.setStretchFactor(1, 6)
-        self._splitter.setSizes([470, 560])
+        self._splitter.setSizes([500, 570])
         self._root_layout.addWidget(self._splitter, 1)
 
         footer = QHBoxLayout()
@@ -397,6 +443,21 @@ class SpinodyneMetricsDialog(QDialog):
 
         self.set_result(cached)
 
+    def _on_dhi_mode_changed(self):
+        mode = self.dhi_mode_combo.currentData() or "original"
+        if mode in ("original", "four_corner"):
+            try:
+                save_spinodyne_settings(dhi_method=mode)
+            except Exception:
+                pass
+        if self._cached is not None:
+            cur_tab = self._tabs.currentIndex()
+            cur_row = -1
+            cur_widget = self._tabs.currentWidget()
+            if isinstance(cur_widget, QTableWidget):
+                cur_row = cur_widget.currentRow()
+            self.set_result(self._cached, preserve_tab=cur_tab, preserve_row=cur_row)
+
     def set_anonymized(self, enabled):
         self._summary_label.set_anonymized(enabled)
         self._preview.path_label.set_anonymized(enabled)
@@ -405,7 +466,7 @@ class SpinodyneMetricsDialog(QDialog):
         if self._cached is not None:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(self._cached.cache_dir).resolve())))
 
-    def set_result(self, cached: SpinodyneCachedResult):
+    def set_result(self, cached: SpinodyneCachedResult, *, preserve_tab: int = -1, preserve_row: int = -1):
         self._cached = cached
         meta = cached.meta
         lv = meta.get("ai_level_volumes_mm3") or {}
@@ -421,6 +482,7 @@ class SpinodyneMetricsDialog(QDialog):
         self._tabs.clear()
         report = cached.report or {}
         gm = report.get("global_metrics") or {}
+        dhi_mode = self.dhi_mode_combo.currentData() or "original"
 
         # Tab 1: 全局参数与 Stage A 概率
         global_specs = [
@@ -453,7 +515,7 @@ class SpinodyneMetricsDialog(QDialog):
         )
         self._tabs.addTab(g_table, "全局与突出")
 
-        # Tab 2: 椎间盘指标（含高度线 dm 与倾斜角线 dia 切换）
+        # Tab 2: 椎间盘指标（支持原始 DHI、四角点法 DHI 及双算法对比，附四角点标注线图切换）
         disc_rows = []
         disc_specs = []
         for d in report.get("discs") or []:
@@ -463,22 +525,78 @@ class SpinodyneMetricsDialog(QDialog):
             dm = d.get("dm") or {}
             dia = d.get("dia") or {}
             prev = d.get("previews") or {}
-            disc_rows.append([
-                lvl,
-                _fmt(dm.get("dh_mm"), " mm"),
-                _fmt(dm.get("dhi")),
-                _fmt(dm.get("hdr")),
-                _fmt(dia.get("dia_deg"), "°"),
-            ])
-            disc_specs.append((
-                f"椎间盘 {lvl}",
-                "",
-                [
-                    ("高度测量线 (DM: 前/中/后)", cached.preview_path(prev.get("dm") or f"previews/discs/disc_{lvl}_dm.png")),
-                    ("倾斜角测量线 (DIA)", cached.preview_path(prev.get("dia") or f"previews/discs/disc_{lvl}_dia.png")),
-                ],
-            ))
-        d_table = _make_table(["节段", "平均高度 DH", "高度指数 DHI", "高径比 HDR", "倾斜角 DIA"], disc_rows)
+            dhi_info = extract_disc_dhi(dm)
+            dhi_orig = dhi_info["dhi_original"]
+            dhi_4pt = dhi_info["dhi_four_corner"]
+            detail = dhi_info["detail"]
+
+            if dhi_mode == "four_corner":
+                ac_txt = (
+                    f"{_fmt(detail.get('a_mm'))} / {_fmt(detail.get('c_mm'))}"
+                    if detail else "—"
+                )
+                no_txt = (
+                    f"{_fmt(detail.get('n_mm'))} / {_fmt(detail.get('o_mm'))}"
+                    if detail else "—"
+                )
+                disc_rows.append([
+                    lvl,
+                    _fmt(dm.get("dh_mm"), " mm"),
+                    _fmt_dhi(dhi_4pt),
+                    ac_txt,
+                    no_txt,
+                    _fmt(dia.get("dia_deg"), "°"),
+                ])
+            elif dhi_mode == "both":
+                disc_rows.append([
+                    lvl,
+                    _fmt(dm.get("dh_mm"), " mm"),
+                    _fmt_dhi(dhi_orig),
+                    _fmt_dhi(dhi_4pt),
+                    _fmt(dm.get("hdr")),
+                    _fmt(dia.get("dia_deg"), "°"),
+                ])
+            else:
+                disc_rows.append([
+                    lvl,
+                    _fmt(dm.get("dh_mm"), " mm"),
+                    _fmt_dhi(dhi_orig),
+                    _fmt(dm.get("hdr")),
+                    _fmt(dia.get("dia_deg"), "°"),
+                ])
+
+            opt_4pt = (
+                "四角点 DHI 标注线 (4pt)",
+                cached.preview_path(prev.get("dhi_4pt") or f"previews/discs/disc_{lvl}_dhi_4pt.png"),
+            )
+            opt_dm = (
+                "高度测量线 (DM: 前/中/后)",
+                cached.preview_path(prev.get("dm") or f"previews/discs/disc_{lvl}_dm.png"),
+            )
+            opt_dia = (
+                "倾斜角测量线 (DIA)",
+                cached.preview_path(prev.get("dia") or f"previews/discs/disc_{lvl}_dia.png"),
+            )
+            ordered_opts = (
+                [opt_4pt, opt_dm, opt_dia]
+                if dhi_mode in ("four_corner", "both")
+                else [opt_dm, opt_4pt, opt_dia]
+            )
+            sub_parts = [f"原始 DHI={_fmt_dhi(dhi_orig)}", f"四角点 DHI={_fmt_dhi(dhi_4pt)}"]
+            if detail and detail.get("a_mm") is not None:
+                sub_parts.append(
+                    f"a={_fmt(detail.get('a_mm'))}, c={_fmt(detail.get('c_mm'))}, "
+                    f"n={_fmt(detail.get('n_mm'))}, o={_fmt(detail.get('o_mm'))} mm"
+                )
+            disc_specs.append((f"椎间盘 {lvl}", " · ".join(sub_parts), ordered_opts))
+
+        if dhi_mode == "four_corner":
+            disc_headers = ["节段", "平均高 DH", "DHI (四角点)", "a / c (mm)", "n / o (mm)", "倾斜角 DIA"]
+        elif dhi_mode == "both":
+            disc_headers = ["节段", "平均高 DH", "DHI (原始)", "DHI (四角点)", "高径比 HDR", "倾斜角 DIA"]
+        else:
+            disc_headers = ["节段", "平均高度 DH", "DHI (原始)", "高径比 HDR", "倾斜角 DIA"]
+        d_table = _make_table(disc_headers, disc_rows)
         d_table.currentCellChanged.connect(
             lambda row, _c, _pr, _pc: self._show_spec(disc_specs, row)
         )
@@ -514,7 +632,13 @@ class SpinodyneMetricsDialog(QDialog):
         )
         self._tabs.addTab(v_table, f"椎体 ({len(vert_rows)})")
 
-        if global_specs:
+        if 0 <= preserve_tab < self._tabs.count():
+            self._tabs.setCurrentIndex(preserve_tab)
+            active_widget = self._tabs.currentWidget()
+            if isinstance(active_widget, QTableWidget) and active_widget.rowCount() > 0:
+                target_row = preserve_row if 0 <= preserve_row < active_widget.rowCount() else 0
+                active_widget.selectRow(target_row)
+        elif global_specs:
             g_table.selectRow(1 if len(global_specs) > 1 else 0)
 
     def _show_spec(self, specs, row: int):

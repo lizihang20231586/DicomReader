@@ -3,5 +3,11 @@
   "export_root": "D:\\YourData\\DicomReader_Exports",
   "measurement_root": "D:\\YourData\\DicomReader_Measurements",
   "legacy_measurement_root": "D:\\YourData\\Legacy_Slicer_Measurements",
-  "dhv_logic": "./dhv_logic"
+  "dhv_logic": "./dhv_logic",
+  "spinodyne": {
+    "base_url": "http://127.0.0.1:25025",
+    "token": "",
+    "timeout_sec": 900,
+    "dhi_method": "original"
+  }
 }
