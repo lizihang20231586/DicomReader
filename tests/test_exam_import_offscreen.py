@@ -31,6 +31,7 @@ from spine_reader.exam_import import (
     get_catalog_with_exam_folder_snapshot,
     inspect_exam_folder,
     refresh_catalog_for_single_exam,
+    scan_root_conventions,
 )
 from spine_reader.measurements import MeasurementStore
 
@@ -332,8 +333,26 @@ def run_catalog_folder_changes(root: Path):
         assert get_catalog_with_exam_folder_snapshot(data_root)["exam_folder_snapshot"] == with_duplicate["exam_folder_snapshot"]
 
 
+def run_pinyin_search():
+    patient = {
+        "patient_name": "陈鑫",
+        "patient_id": "SYNTHETIC-XIN",
+        "exams": [{"study_uid": "1.2.3", "exam_folder": "R0999_陈鑫_20240101", "study_date": "20240101"}],
+    }
+    assert "cx" in MainWindow._patient_search_text(patient).split()
+    options = scan_root_conventions(None, {"patients": [patient]})["patient_search_options"]
+    picker = ExistingPatientDialog(options)
+    try:
+        picker.search_edit.setText("CX")
+        assert picker.results.topLevelItemCount() == 1
+        assert picker.results.topLevelItem(0).text(1) == patient["patient_name"]
+    finally:
+        picker.close()
+
+
 def main():
     app = QApplication.instance() or QApplication(sys.argv)
+    run_pinyin_search()
     with tempfile.TemporaryDirectory() as tmp:
         from app.remote_control import GuiRemoteServer
         with (

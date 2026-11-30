@@ -21,6 +21,7 @@ from pathlib import Path
 
 from . import catalog, names
 from .file_lock import exclusive_file_lock
+from .names import pinyin_initials
 
 FOLDER_CODE_RE = re.compile(r"^([A-Za-z]+)(\d+)_([^_]+)_(\d{8})(?:-\d+)?$")
 ILLEGAL_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
@@ -111,47 +112,6 @@ def get_catalog_with_exam_folder_snapshot(data_root: str | Path, *, force: bool 
             return rebuilt
         folders = after_scan
     raise CatalogRefreshRequired("建立索引时检查目录仍在变化，请等当前文件操作结束后再刷新。")
-
-
-def pinyin_initials(text: str) -> str:
-    """提取中文姓名的拼音首字母（与 MainWindow 搜索口径一致），供 DICOM 拼音反查已有患者。"""
-    overrides = {
-        "婧": "j", "佴": "n", "潾": "l", "鎏": "l", "镪": "q", "冼": "x",
-        "曾": "z", "查": "z", "仇": "q", "解": "x", "单": "s", "朴": "p",
-        "区": "o", "繁": "p", "翟": "z", "员": "y", "能": "n", "沈": "s",
-        "叶": "y", "贾": "j", "闫": "y", "阎": "y", "俞": "y", "於": "y",
-        "芮": "r", "奚": "x", "靳": "j", "储": "c", "费": "f", "纪": "j",
-        "符": "f", "滕": "t", "缪": "m", "闵": "m", "卞": "b", "晁": "c",
-        "鲍": "b", "邹": "z", "窦": "d", "戚": "q", "柏": "b", "盛": "s",
-    }
-    bounds = (
-        (0xB0A1, "a"), (0xB0C5, "b"), (0xB2C1, "c"), (0xB4EE, "d"),
-        (0xB6EA, "e"), (0xB7A2, "f"), (0xB8C1, "g"), (0xB9FE, "h"),
-        (0xBBF7, "j"), (0xBFA6, "k"), (0xC0AC, "l"), (0xC2E8, "m"),
-        (0xC4C3, "n"), (0xC5B6, "o"), (0xC5BE, "p"), (0xC6DA, "q"),
-        (0xC8BB, "r"), (0xC8F6, "s"), (0xCBFA, "t"), (0xCDDA, "w"),
-        (0xCEF4, "x"), (0xD1B9, "y"), (0xD4D1, "z"),
-    )
-    out = []
-    for ch in str(text or ""):
-        if ch in overrides:
-            out.append(overrides[ch])
-            continue
-        if "\u4e00" <= ch <= "\u9fff":
-            try:
-                raw = ch.encode("gb2312")
-                code = (raw[0] << 8) | raw[1]
-                if 0xB0A1 <= code <= 0xD7F9:
-                    letter = "a"
-                    for threshold, init in bounds:
-                        if code >= threshold:
-                            letter = init
-                        else:
-                            break
-                    out.append(letter)
-            except UnicodeEncodeError:
-                pass
-    return "".join(out)
 
 
 def sanitize_token(value: str) -> str:

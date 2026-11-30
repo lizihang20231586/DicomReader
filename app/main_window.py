@@ -33,6 +33,7 @@ from app.workers import CatalogWorker, DeriveWorker, ExamWorker, LoadWorker
 from spine_reader import geometry
 from spine_reader import patient_groups as groups
 from spine_reader.measure_geometry import ANGLE_TOOLS, measure_values
+from spine_reader.names import pinyin_initials
 
 # 日志只在 app.main 启动时初始化；未初始化时（如测试）这些调用不产生任何输出。
 log = logging.getLogger("dicom-reader.app")
@@ -2079,47 +2080,6 @@ class MainWindow(QMainWindow):
         self.search_edit.selectAll()
 
     @staticmethod
-    def _pinyin_initials(text: str) -> str:
-        """Return lowercase Pinyin initials for Chinese characters using GB2312 boundary table + overrides."""
-        overrides = {
-            "婧": "j", "佴": "n", "潾": "l", "鎏": "l", "镪": "q", "冼": "x",
-            "曾": "z", "查": "z", "仇": "q", "解": "x", "单": "s", "朴": "p",
-            "区": "o", "繁": "p", "翟": "z", "员": "y", "能": "n", "沈": "s",
-            "叶": "y", "贾": "j", "闫": "y", "阎": "y", "俞": "y", "於": "y",
-            "芮": "r", "奚": "x", "靳": "j", "储": "c", "费": "f", "纪": "j",
-            "符": "f", "滕": "t", "缪": "m", "闵": "m", "卞": "b", "晁": "c",
-            "鲍": "b", "邹": "z", "窦": "d", "戚": "q", "柏": "b", "盛": "s",
-        }
-        bounds = (
-            (0xB0A1, "a"), (0xB0C5, "b"), (0xB2C1, "c"), (0xB4EE, "d"),
-            (0xB6EA, "e"), (0xB7A2, "f"), (0xB8C1, "g"), (0xB9FE, "h"),
-            (0xBBF7, "j"), (0xBFA6, "k"), (0xC0AC, "l"), (0xC2E8, "m"),
-            (0xC4C3, "n"), (0xC5B6, "o"), (0xC5BE, "p"), (0xC6DA, "q"),
-            (0xC8BB, "r"), (0xC8F6, "s"), (0xCBFA, "t"), (0xCDDA, "w"),
-            (0xCEF4, "x"), (0xD1B9, "y"), (0xD4D1, "z"),
-        )
-        out = []
-        for ch in str(text or ""):
-            if ch in overrides:
-                out.append(overrides[ch])
-                continue
-            if "\u4e00" <= ch <= "\u9fff":
-                try:
-                    raw = ch.encode("gb2312")
-                    code = (raw[0] << 8) | raw[1]
-                    if 0xB0A1 <= code <= 0xD7F9:
-                        letter = "a"
-                        for threshold, init in bounds:
-                            if code >= threshold:
-                                letter = init
-                            else:
-                                break
-                        out.append(letter)
-                except UnicodeEncodeError:
-                    pass
-        return "".join(out)
-
-    @staticmethod
     def _norm(text):
         return str(text or "").lower().replace("-", "").replace("_", " ")
 
@@ -2128,7 +2088,7 @@ class MainWindow(QMainWindow):
         p_name = str(patient.get("patient_name") or "")
         return cls._norm(" ".join([
             p_name,
-            cls._pinyin_initials(p_name),
+            pinyin_initials(p_name),
             str(patient.get("display_name") or ""),
             str(patient.get("patient_id") or ""),
             " ".join(str(x) for x in (patient.get("patient_ids") or [])),
