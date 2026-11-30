@@ -54,7 +54,7 @@ git add -A
 
 # 安全红线检查：绝不允许 config.json 或任何医学数据文件进入暂存区
 $staged = git diff --cached --name-only
-$forbidden = $staged | Where-Object { $_ -match '(^config\.json$|\.dcm$|\.dicom$|\.nrrd$|\.npy$|\.xlsx$|\.csv$|^outputs/|^workspace_data/)' }
+$forbidden = $staged | Where-Object { $_ -match '(^config\.json$|\.dcm$|\.dicom$|\.nrrd$|\.nii(\.gz)?$|\.npy$|\.xlsx$|\.csv$|^outputs/|^workspace_data/|^Dataset501_)' }
 if ($forbidden) {
     git reset
     throw "隐私保护拦截：检测到敏感配置文件或数据文件即将被提交 ($($forbidden -join ', '))，已自动中止！"

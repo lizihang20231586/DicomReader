@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import logging
+import math
 import sys
 from collections import Counter
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import QItemSelectionModel, QPointF, QSignalBlocker, QSize, Qt, QTimer, Slot
-from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
+from PySide6.QtCore import QEvent, QItemSelectionModel, QPointF, QSignalBlocker, QSize, Qt, QTimer, Slot
+from PySide6.QtGui import (
+    QAction, QActionGroup, QColor, QFont, QIcon, QKeySequence, QPainter, QPen, QPixmap, QRadialGradient, QShortcut,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
     QMainWindow, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSplitter, QTableWidget, QTabWidget,
@@ -18,6 +21,7 @@ from PySide6.QtWidgets import (
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from app.corner_toast import CornerToast
 from app.derived_window import DerivedCoronalWindow
 from app.ai_batch_dialog import confirm_ai_batch
 from app.icons import brand_badge_pixmap, ui_icon
@@ -79,6 +83,8 @@ class MainWindow(QMainWindow):
         self.resize(1500, 900)
         self._catalog = None
         self._catalog_worker = None
+        self._pending_import_root = None
+        self._pending_import_result = None
         self._threads = set()
         self._closing = False
         self._request_counter = 0
@@ -105,15 +111,16 @@ class MainWindow(QMainWindow):
         self._derive_requests = 0
         self._derive_pending = False
         self._derive_worker = None
-        # 后台 AI 测量任务：病人列表里的闪烁标记、完成弹窗，以及点「查看」后自动显示 AI 标注。
+        # 后台 AI 测量任务：病人列表里的渐变呼吸红点、左下角自动渐隐提示，以及点开后自动显示 AI 标注。
         self._ai_jobs = []
+        self._ai_unread_done = []
         self._ai_marker_phase = 0
         self._ai_marker_icons = None
         self._ai_done_box = None
         self._ai_done_job = None
         self._ai_reveal = None
         self._ai_marker_timer = QTimer(self)
-        self._ai_marker_timer.setInterval(700)
+        self._ai_marker_timer.setInterval(90)
         self._ai_marker_timer.timeout.connect(self._blink_ai_markers)
 
         from spine_reader.config import DATA_ROOT
@@ -123,6 +130,7 @@ class MainWindow(QMainWindow):
         self._folder_items = {}
         self._patient_anchors = {}
         self._build_ui(measurement_store, measurement_rater)
+        self._corner_toast = CornerToast(self)
         self._remote_server = GuiRemoteServer(self)
         self._remote_server.start()
         if autoload_catalog:
@@ -263,7 +271,7 @@ class MainWindow(QMainWindow):
         self.histogram_btn.clicked.connect(self._show_histogram)
         self.results_btn.clicked.connect(self._show_results)
         browse_btn.clicked.connect(self._browse_root)
-        self.import_exam_btn.clicked.connect(self._import_single_exam)
+        self.import_exam_btn.clicked.connect(self._begin_exam_import)
         refresh_btn.clicked.connect(lambda: self._start_catalog(self.root_edit.text().strip()))
         force_btn.clicked.connect(lambda: self._start_catalog(self.root_edit.text().strip(), force=True))
         self.auto_wl_btn.clicked.connect(lambda: self.canvas.auto_window_percentile())
@@ -289,6 +297,8 @@ class MainWindow(QMainWindow):
         tree_header.setSectionResizeMode(QHeaderView.Interactive)
         for column, width in enumerate((198, 52, 40, 74)):
             self.tree.setColumnWidth(column, width)
+        self._tree_multi_selecting = False
+        self.tree.viewport().installEventFilter(self)
         self.tree.itemExpanded.connect(self._on_exam_expanded)
         self.tree.currentItemChanged.connect(self._on_series_selected)
         self.tree.itemSelectionChanged.connect(self._sync_group_controls)
@@ -415,7 +425,9 @@ class MainWindow(QMainWindow):
         self.sidebar = QTabWidget()
         self.sidebar.setObjectName("mainSidebar")
         self.sidebar.setDocumentMode(True)
-        self.measurement_panel = MeasurementPanel(self.sidebar, store=measurement_store, rater=measurement_rater)
+        self.measurement_panel = MeasurementPanel(
+            self.sidebar, store=measurement_store, rater=measurement_rater, data_root=self._root,
+        )
         measurement_scroll = QScrollArea(self.sidebar)
         measurement_scroll.setWidgetResizable(True)
         measurement_scroll.setFrameShape(QScrollArea.NoFrame)
@@ -429,6 +441,9 @@ class MainWindow(QMainWindow):
         self.measurement_panel.cancel_preview_requested.connect(sagittal.cancel_stroke)
         sagittal.stroke_preview.connect(self.measurement_panel.preview_slice)
         sagittal.stroke_committed.connect(self.measurement_panel.apply_slice)
+        sagittal.stroke_committed.connect(lambda *_: self._acknowledge_current_ai_unread())
+        self.measurement_panel.ai_load_button.clicked.connect(self._acknowledge_current_ai_unread)
+        self.measurement_panel.ai_delete_button.clicked.connect(self._acknowledge_current_ai_unread)
         self._undo_shortcut = QShortcut(QKeySequence.Undo, self)
         self._undo_shortcut.activated.connect(self._undo_annotation)
         self._redo_measure_shortcuts = [QShortcut(QKeySequence(keys), self) for keys in ("Ctrl+Y", "Ctrl+Shift+Z")]
@@ -518,6 +533,8 @@ class MainWindow(QMainWindow):
         self._threads.discard(worker)
         if self._catalog_worker is worker:
             self._catalog_worker = None
+            if self._pending_import_root is not None and not self._closing:
+                QTimer.singleShot(0, self._continue_exam_import)
         if self._derive_worker is worker:
             self._derive_worker = None
             if not self._closing and self._derive_pending and self._derived_source is not None:
@@ -544,6 +561,8 @@ class MainWindow(QMainWindow):
         self._ai_marker_timer.stop()
         if self._ai_done_box is not None:
             self._ai_done_box.close()
+        if getattr(self, "_corner_toast", None) is not None:
+            self._corner_toast.close()
         if getattr(self, "_remote_server", None) is not None:
             self._remote_server.stop()
         ai_idle = self.measurement_panel.stop_background_workers()
@@ -562,10 +581,43 @@ class MainWindow(QMainWindow):
         if self._closing and not self._threads:
             QTimer.singleShot(0, self.close)
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if getattr(self, "_corner_toast", None) is not None:
+            self._corner_toast.reposition()
+
     def _browse_root(self):
         path = QFileDialog.getExistingDirectory(self, "选择数据根目录", self.root_edit.text())
         if path:
             self._start_catalog(path)
+
+    def _begin_exam_import(self):
+        if self._closing or self._pending_import_root is not None:
+            return
+        data_root = self.root_edit.text().strip() or self._root
+        target_root = Path(data_root).resolve() if data_root else None
+        if target_root is None or not target_root.is_dir():
+            self._import_single_exam()
+            return
+        if self._catalog is not None and target_root == Path(self._root).resolve():
+            from spine_reader.exam_import import catalog_matches_exam_folders
+
+            if catalog_matches_exam_folders(target_root, self._catalog):
+                self._import_single_exam()
+                return
+
+        self._pending_import_root = target_root
+        if self._catalog_worker is None:
+            self._start_catalog(data_root)
+            if self._catalog_worker is None:
+                self._pending_import_root = None
+
+    def _continue_exam_import(self):
+        target_root = self._pending_import_root
+        self._pending_import_root = None
+        data_root = self.root_edit.text().strip() or self._root
+        if target_root is not None and target_root == Path(data_root).resolve():
+            self._begin_exam_import()
 
     def _import_single_exam(self, source_dir: str = ""):
         data_root = self.root_edit.text().strip() or self._root
@@ -583,9 +635,12 @@ class MainWindow(QMainWindow):
         from app.exam_import_dialog import ExamImportDialog
         from spine_reader.exam_import import inspect_exam_folder, refresh_catalog_for_single_exam
 
+        same_root = Path(data_root).resolve() == Path(self._root).resolve()
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            inspection = inspect_exam_folder(chosen, data_root=data_root, catalog_data=self._catalog)
+            inspection = inspect_exam_folder(
+                chosen, data_root=data_root, catalog_data=self._catalog if same_root else None,
+            )
         except Exception as exc:  # noqa: BLE001
             QApplication.restoreOverrideCursor()
             QMessageBox.warning(self, "无法识别 DICOM 检查", str(exc))
@@ -597,74 +652,87 @@ class MainWindow(QMainWindow):
             return None
 
         result = dialog.import_result
+        if not same_root or self._catalog is None:
+            self._start_catalog(data_root, force=True, import_result=result)
+            return result
+
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            self._root = data_root
-            self.root_edit.setText(data_root)
-            if result.get("old_dir"):
-                self._exam_cache.pop(result["old_dir"], None)
-            self._exam_cache.pop(result["target_dir"], None)
             updated_catalog = refresh_catalog_for_single_exam(
                 data_root,
                 self._catalog,
                 target_dir=result["target_dir"],
                 old_dir=result.get("old_dir") or "",
             )
-            self._on_catalog_done(updated_catalog)
         except Exception as exc:  # noqa: BLE001
-            QApplication.restoreOverrideCursor()
-            log.error("增量更新目录索引失败，回退全量索引：%s", exc)
-            self._start_catalog(data_root, force=True)
+            log.error("增量更新目录索引失败，回退全量索引：%s", type(exc).__name__)
+            self._start_catalog(data_root, force=True, import_result=result)
             return result
         finally:
-            if QApplication.overrideCursor() is not None:
-                QApplication.restoreOverrideCursor()
+            QApplication.restoreOverrideCursor()
 
-        self._focus_imported_exam(result)
-        self.statusBar().showMessage(
-            f"已完成{result['action_label']}：{result['target_folder']}", 8000
-        )
-        log.info("单检查导入完成（方式=%s）", result["mode"])
+        self._root = data_root
+        self.measurement_panel.data_root = data_root
+        self.root_edit.setText(data_root)
+        self._reset_exam()
+        # 增量索引可能把这次导入关联的复查合并到另一条检查记录。
+        self._exam_cache.clear()
+        self._render_catalog(updated_catalog)
+        self._finish_exam_import(result)
         return result
 
-    def _focus_imported_exam(self, result: dict):
+    def _finish_exam_import(self, result: dict):
+        message = f"已完成{result['action_label']}：{result['target_folder']}"
+        if not self._focus_imported_exam(result):
+            message += " · 目录中未找到对应检查"
+        self.statusBar().showMessage(message, 8000)
+        log.info("单检查导入完成（方式=%s）", result["mode"])
+
+    def _focus_imported_exam(self, result: dict) -> bool:
         target_uid = result.get("study_uid") or ""
-        target_folder = result.get("target_folder") or ""
-        target_dir = str(Path(result["target_dir"]).resolve()) if result.get("target_dir") else ""
-        if self.search_edit.text().strip():
+        target_folder = result["target_folder"]
+        target_dir = Path(result["target_dir"])
+        target = None
+        best_rank = (False, False)
+        for patient_item in self._patients_in_tree_order():
+            for index in range(patient_item.childCount()):
+                exam_item = patient_item.child(index)
+                exam = exam_item.data(0, ROLE_DATA) or {}
+                directories = [Path(exam[key]) for key in ("exam_dir", "supplement_exam_dir") if exam.get(key)]
+                matches_target = any(directory == target_dir or target_dir in directory.parents
+                                     for directory in directories)
+                matches_target = matches_target or target_folder in (
+                    exam.get("exam_folder"), exam.get("supplement_exam_folder"),
+                )
+                matches_uid = bool(target_uid) and target_uid in (exam.get("study_uid"), exam.get("supplement_study_uid"))
+                rank = (matches_target, matches_uid)
+                if rank > best_rank:
+                    target = exam_item
+                    best_rank = rank
+        if target is None:
+            return False
+        if target.isHidden():
             self.search_edit.clear()
             self._search_timer.stop()
             self._apply_patient_filter()
-        for p_item in self._patients_in_tree_order():
-            for idx in range(p_item.childCount()):
-                ex_item = p_item.child(idx)
-                ex = ex_item.data(0, ROLE_DATA) or {}
-                ex_dirs = {
-                    str(Path(ex[k]).resolve())
-                    for k in ("exam_dir", "supplement_exam_dir")
-                    if ex.get(k) and Path(ex[k]).exists()
-                }
-                if (
-                    (target_dir and target_dir in ex_dirs)
-                    or (target_uid and target_uid in {ex.get("study_uid"), ex.get("supplement_study_uid")})
-                    or (target_folder and ex.get("exam_folder") == target_folder)
-                ):
-                    self._expand_patient_path(ex_item)
-                    ex_item.setExpanded(True)
-                    self.tree.setCurrentItem(ex_item, 0, QItemSelectionModel.ClearAndSelect)
-                    self.tree.scrollToItem(ex_item)
-                    return
+        self._expand_patient_path(target)
+        target.setExpanded(True)
+        self.tree.setCurrentItem(target, 0, QItemSelectionModel.ClearAndSelect)
+        self.tree.scrollToItem(target)
+        return True
 
-    def _start_catalog(self, root: str, force: bool = False):
+    def _start_catalog(self, root: str, force: bool = False, *, import_result=None):
         if not root or not Path(root).is_dir():
             QMessageBox.warning(self, "路径无效", f"目录不存在：{root}")
             return
-        if not self._request_leave():
+        if import_result is None and not self._request_leave():
             self.root_edit.setText(self._root)
             return
         if self._catalog_worker is not None:
             self._catalog_worker.requestInterruption()
+        self._pending_import_result = import_result
         self._root = root
+        self.measurement_panel.data_root = root
         self._groups = groups.PatientGroups(root)
         self._patient_items.clear()
         self._folder_items.clear()
@@ -700,6 +768,13 @@ class MainWindow(QMainWindow):
     def _on_catalog_done(self, catalog):
         if self._closing or (self.sender() is not None and self.sender() is not self._catalog_worker):
             return
+        self._render_catalog(catalog)
+        result = self._pending_import_result
+        self._pending_import_result = None
+        if result is not None:
+            self._finish_exam_import(result)
+
+    def _render_catalog(self, catalog):
         self._catalog = catalog
         self._selected_item = None
         self._patient_items.clear()
@@ -755,9 +830,15 @@ class MainWindow(QMainWindow):
     def _on_catalog_failed(self, message: str):
         if self._closing or self.sender() is not self._catalog_worker:
             return
-        self.statusBar().showMessage("索引失败")
+        if self._pending_import_root == Path(self._root).resolve():
+            self._pending_import_root = None
+        title = "索引失败"
+        if self._pending_import_result is not None:
+            self._pending_import_result = None
+            title = "检查已导入，目录索引失败"
+        self.statusBar().showMessage(title)
         log.error("目录索引失败：%s", message)
-        QMessageBox.critical(self, "索引失败", message)
+        QMessageBox.critical(self, title, message)
 
     def _patient_for_item(self, item):
         while item is not None and item.data(0, ROLE_KIND) != "patient":
@@ -1153,11 +1234,31 @@ class MainWindow(QMainWindow):
         with QSignalBlocker(self.tree):
             self.tree.setCurrentItem(self._selected_item, 0, QItemSelectionModel.ClearAndSelect)
 
+    def eventFilter(self, watched, event):
+        if hasattr(self, "tree") and watched is self.tree.viewport():
+            if event.type() == QEvent.MouseButtonPress:
+                self._tree_multi_selecting = bool(
+                    event.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier)
+                )
+                if not self._tree_multi_selecting:
+                    clicked = self.tree.itemAt(event.position().toPoint())
+                    target = clicked
+                    while target is not None and target.data(0, ROLE_KIND) not in ("exam", "patient"):
+                        target = target.parent()
+                    if target is not None and (
+                        target is self._exam_item
+                        or (self._exam_item is not None and target is self._exam_item.parent())
+                    ):
+                        self._acknowledge_current_ai_unread()
+            elif event.type() == QEvent.MouseButtonRelease:
+                self._tree_multi_selecting = False
+        return super().eventFilter(watched, event)
+
     def _on_series_selected(self):
         node = self.tree.currentItem()
         if self._closing or node is None:
             return
-        if QApplication.keyboardModifiers() & (Qt.ControlModifier | Qt.ShiftModifier):
+        if self._tree_multi_selecting:
             return
         item = node
         while item is not None and item.data(0, ROLE_KIND) != "exam":
@@ -1207,6 +1308,9 @@ class MainWindow(QMainWindow):
         self._patient = item.parent().data(0, ROLE_DATA)
         self._exam = exam
         self._requested_series = path
+        unread_series = self._clear_unread_ai_for_exam(exam)
+        if unread_series and not path:
+            self._ai_reveal = unread_series
         for role in PLANES:
             self._canvases[role].set_placeholder(f"正在加载{PLANE_LABELS[role]}…")
         self._update_layout()
@@ -1648,6 +1752,7 @@ class MainWindow(QMainWindow):
     # ---------------- 后台 AI 测量：病人列表标记与完成提示 ----------------
     _AI_RUNNING_TIP = "AI 测量进行中（服务器推理）"
     _AI_QUEUED_TIP = "AI 排队中（还没发给服务器）"
+    _AI_DONE_TIP = "AI 标注已完成（点击查看）"
     _AI_PHASE_TIPS = {
         "server_running": _AI_RUNNING_TIP,
         "downloading": "正在下载并保存 AI 结果",
@@ -1667,15 +1772,48 @@ class MainWindow(QMainWindow):
         return (a.get("anchors") == b.get("anchors")
                 and a.get("series_dir") == b.get("series_dir"))
 
+    def _update_ai_marker_timer(self):
+        if self._ai_jobs or self._ai_unread_done:
+            if not self._ai_marker_timer.isActive():
+                self._ai_marker_phase = 0
+                self._ai_marker_timer.start()
+        else:
+            self._ai_marker_timer.stop()
+
+    def _clear_unread_ai_for_exam(self, exam) -> str:
+        """清除指定检查的已完成未读红点，返回匹配到的矢状位序列目录（供自动开启 AI 叠加显示）。"""
+        if not exam or not self._ai_unread_done:
+            return ""
+        matched_series = ""
+        kept = []
+        for entry in self._ai_unread_done:
+            if self._same_exam(entry.get("exam"), exam):
+                if not matched_series and entry.get("series_dir"):
+                    matched_series = str(entry["series_dir"])
+            else:
+                kept.append(entry)
+        if len(kept) != len(self._ai_unread_done):
+            self._ai_unread_done = kept
+            self._sync_ai_markers()
+            self._update_ai_marker_timer()
+        return matched_series
+
+    @Slot()
+    def _acknowledge_current_ai_unread(self):
+        if self._exam is not None:
+            self._clear_unread_ai_for_exam(self._exam)
+
     @Slot(object)
     def _on_ai_job_started(self, job):
         job = dict(job)
         job["anchors"] = groups.patient_anchors(job.get("patient") or {})
+        self._ai_unread_done = [
+            done for done in self._ai_unread_done if not self._same_ai_job(done, job)
+        ]
         # 同一个任务会通知两次：加入队列时，和真正开始运行时。按患者和序列替换，不重复登记。
         self._ai_jobs = [running for running in self._ai_jobs if not self._same_ai_job(running, job)]
         self._ai_jobs.append(job)
-        self._ai_marker_phase = 0
-        self._ai_marker_timer.start()
+        self._update_ai_marker_timer()
         if not (job.get("batch") and job.get("queued")):
             self._sync_ai_markers()
         log.info("AI 测量%s", "加入队列" if job.get("queued") else "开始推理")
@@ -1694,9 +1832,13 @@ class MainWindow(QMainWindow):
         ended = dict(job)
         ended["anchors"] = groups.patient_anchors(job.get("patient") or {})
         self._ai_jobs = [running for running in self._ai_jobs if not self._same_ai_job(running, ended)]
+        if not self._closing and state == "finished":
+            self._ai_unread_done = [
+                done for done in self._ai_unread_done if not self._same_ai_job(done, ended)
+            ]
+            self._ai_unread_done.append(ended)
         self._sync_ai_markers()
-        if not self._ai_jobs:
-            self._ai_marker_timer.stop()
+        self._update_ai_marker_timer()
         log.info("AI 测量结束：%s", state)
         if self._closing:
             return
@@ -1704,7 +1846,7 @@ class MainWindow(QMainWindow):
             label = "已有 AI 缓存，已跳过" if state == "skipped" else "未完成，可检查影像或服务器连接后重试"
             self.statusBar().showMessage(f"批量 AI：{self._ai_job_display_name(job)} · {label}", 8000)
         if state == "finished":
-            self._show_ai_done_popup(job)
+            self._show_ai_done_popup(ended)
 
     def _ai_job_display_name(self, job):
         patient = job.get("patient") or {}
@@ -1733,38 +1875,50 @@ class MainWindow(QMainWindow):
                     found.append((item, exam_item))
         return found
 
-    def _ai_marker_icon(self, bright):
-        """病人列表里的 AI 标记：洋红色圆点，运行时亮暗交替。"""
+    def _ai_marker_icon(self, phase=None):
+        """患者姓名列处的渐变呼吸闪烁红点（12 帧余弦径向发光渐变）。"""
+        n_frames = 12
         if self._ai_marker_icons is None:
             size = max(self.tree.iconSize().width(), 16)
             icons = []
-            for alpha in (255, 70):
+            for step in range(n_frames):
+                wave = 0.5 * (1.0 + math.cos(2.0 * math.pi * step / n_frames))
+                core_alpha = int(round(70 + 185 * wave))
+                halo_alpha = int(round(12 + 95 * wave))
                 pixmap = QPixmap(size * 2, size * 2)
                 pixmap.setDevicePixelRatio(2.0)
                 pixmap.fill(Qt.transparent)
                 painter = QPainter(pixmap)
                 painter.setRenderHint(QPainter.Antialiasing, True)
-                painter.setPen(QPen(QColor(255, 255, 255, 235), 1.0))
-                painter.setBrush(QColor(222, 20, 98, alpha))
-                painter.drawEllipse(QPointF(size / 2, size / 2), size * 0.34, size * 0.34)
+                center = QPointF(size / 2, size / 2)
+                glow = QRadialGradient(center, size * 0.46)
+                glow.setColorAt(0.0, QColor(225, 29, 72, halo_alpha))
+                glow.setColorAt(1.0, QColor(225, 29, 72, 0))
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(glow)
+                painter.drawEllipse(center, size * 0.46, size * 0.46)
+                painter.setPen(QPen(QColor(255, 255, 255, int(round(150 + 95 * wave))), 0.9))
+                painter.setBrush(QColor(225, 29, 72, core_alpha))
+                painter.drawEllipse(center, size * 0.31, size * 0.31)
                 painter.end()
                 icons.append(QIcon(pixmap))
             self._ai_marker_icons = tuple(icons)
-        return self._ai_marker_icons[0 if bright else 1]
+        idx = (self._ai_marker_phase if phase is None else int(phase)) % len(self._ai_marker_icons)
+        return self._ai_marker_icons[idx]
 
     @Slot()
     def _blink_ai_markers(self):
-        self._ai_marker_phase = (self._ai_marker_phase + 1) % 2
+        self._ai_marker_phase = (self._ai_marker_phase + 1) % 12
         self._sync_ai_markers()
 
     def _sync_ai_markers(self):
-        """给正在做或排队等着做 AI 测量的病人行和检查行加上（或去掉）标记。
-
-        病人行和检查行本来没有图标，所以图标非空就说明是这里标过的，可以放心清除。
-        提示文字区分「服务器正在推理」和「还在本地排队」。
-        """
-        icon = self._ai_marker_icon(bright=self._ai_marker_phase == 0)
-        priority = {tip: rank for rank, tip in enumerate((*self._AI_PHASE_TIPS.values(), self._AI_QUEUED_TIP))}
+        """给正在运行、排队中或已完成待查看的患者姓名列（及检查行）刷新渐变呼吸红点。"""
+        icon = self._ai_marker_icon()
+        priority = {
+            tip: rank for rank, tip in enumerate((
+                *self._AI_PHASE_TIPS.values(), self._AI_QUEUED_TIP, self._AI_DONE_TIP,
+            ))
+        }
         jobs_by_study = {}
         jobs_by_dir = {}
         for job in self._ai_jobs:
@@ -1776,6 +1930,14 @@ class MainWindow(QMainWindow):
                 jobs_by_study.setdefault(exam["study_uid"], []).append(entry)
             elif exam.get("exam_dir"):
                 jobs_by_dir.setdefault(exam["exam_dir"], []).append(entry)
+        for done in self._ai_unread_done:
+            exam = done.get("exam") or {}
+            entry = (done["anchors"], self._AI_DONE_TIP)
+            if exam.get("study_uid"):
+                jobs_by_study.setdefault(exam["study_uid"], []).append(entry)
+            elif exam.get("exam_dir"):
+                jobs_by_dir.setdefault(exam["exam_dir"], []).append(entry)
+
         for item in self._patient_items:
             anchors = self._patient_anchors.get(id(item), set())
             patient_tips = set()
@@ -1816,31 +1978,51 @@ class MainWindow(QMainWindow):
         current = self._volumes.get("sagittal")
         return current is not None and current.series_dir == job.get("series_dir")
 
+    def show_corner_toast(
+        self,
+        title: str,
+        detail: str = "",
+        *,
+        action_text: str = "",
+        on_action=None,
+        accent: str = "#0F766E",
+        duration_ms: int = 4800,
+    ):
+        """在主窗口左下角弹出一条自动消失的轻提示。"""
+        self._ai_done_job = None
+        self._corner_toast.show_toast(
+            title,
+            detail,
+            action_text=action_text,
+            on_action=on_action,
+            accent=accent,
+            duration_ms=duration_ms,
+        )
+
     def _show_ai_done_popup(self, job):
-        """非模态提示：不会打断正在进行的勾画或调窗。"""
-        if self._ai_done_box is not None:
-            self._ai_done_box.close()
-        box = QMessageBox(self)
-        box.setObjectName("aiDoneBox")
-        box.setWindowTitle("AI 测量完成")
-        box.setIcon(QMessageBox.Information)
-        box.setText(self._ai_done_text(job))
+        """从窗口左下角滑出自动消失浮窗，不抢焦点、不使用阻断式弹窗；同时保留患者姓名列的渐变红点。"""
         if self._is_on_ai_exam(job):
-            box.setInformativeText("AI 标注已显示在影像上。如需在 AI 基础上微调并保存，请点右侧的「转为可编辑勾画」。")
+            detail = "AI 标注已叠显示在影像上，可点右侧「转为可编辑勾画」直接修改。"
+            action_text = ""
+            on_action = None
         else:
-            box.setInformativeText("AI 原稿已存入本地缓存，不会丢失。点「查看」回到这次检查并显示 AI 标注。")
-            view = box.addButton("查看", QMessageBox.AcceptRole)
-            view.clicked.connect(lambda: self._jump_to_ai_job(job))
-        box.addButton("知道了", QMessageBox.RejectRole)
-        box.setModal(False)
-        # 出现时不抢键盘焦点：正在输入的文字不会打进弹窗，回车也不会误触按钮。
-        box.setAttribute(Qt.WA_ShowWithoutActivating, True)
-        self._ai_done_box, self._ai_done_job = box, job
-        QApplication.alert(self, 4000)       # 窗口在后台时闪烁任务栏
-        box.show()
-        box.raise_()
+            detail = "患者姓名旁已保留闪烁红点提醒，可随时点开检查查看。"
+            action_text = "查看"
+            on_action = lambda: self._jump_to_ai_job(job)
+
+        self._corner_toast.show_toast(
+            self._ai_done_text(job),
+            detail,
+            action_text=action_text,
+            on_action=on_action,
+            accent="#E11D48",
+            duration_ms=5500,
+        )
+        self._ai_done_box = self._corner_toast
+        self._ai_done_job = job
 
     def _jump_to_ai_job(self, job):
+        self._clear_unread_ai_for_exam(job.get("exam"))
         targets = self._ai_job_exam_items(job)
         if not targets:
             self.statusBar().showMessage("这次检查不在当前的病人列表里，请切换数据目录后手动打开。", 8000)

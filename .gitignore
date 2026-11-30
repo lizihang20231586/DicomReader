@@ -9,14 +9,19 @@ __pycache__/
 # 本地个人配置（可能含本机路径与推理服务 Token，切勿上传；仅保留 config.example.json）
 config.json
 
-# 运行日志、测量记录、导出文件与本地影像目录（严禁上传患者隐私 PHI）
+# 运行日志、测量记录、训练数据集、导出文件与本地影像目录（严禁上传患者隐私 PHI）
 outputs/
 workspace_data/
 _spinodyne_cache/
+Dataset501_*/
+.dataset_sync_state.json
+*.lock
 *.dcm
 *.dicom
 *.nrrd
 *.seg.nrrd
+*.nii
+*.nii.gz
 *.npy
 *.xlsx
 *.csv

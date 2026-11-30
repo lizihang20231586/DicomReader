@@ -2,16 +2,16 @@
 """Build the Excel measurement log from the saved revisions in one directory."""
 from __future__ import annotations
 
-from contextlib import contextmanager
 from datetime import date, datetime, time
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
+
+from .file_lock import exclusive_file_lock
 
 
 SUMMARY_FILENAME = "测量记录总表.xlsx"
@@ -31,27 +31,9 @@ _DATE = "yyyy-mm-dd"
 _DATETIME = _DATE + " hh:mm:ss"
 
 
-@contextmanager
 def measurement_root_lock(root: Path):
     # Serialize record changes and workbook publication across reader processes.
-    with (root / ".measurement-summary.lock").open("a+b") as stream:
-        if os.name == "nt":
-            import msvcrt
-
-            stream.seek(0)
-            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
-            try:
-                yield
-            finally:
-                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(stream, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(stream, fcntl.LOCK_UN)
+    return exclusive_file_lock(root / ".measurement-summary.lock")
 
 
 def _manifests(root: Path):

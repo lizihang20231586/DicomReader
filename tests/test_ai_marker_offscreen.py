@@ -28,6 +28,7 @@ FIRST_NAME, SECOND_NAME = features.FIRST_NAME, features.SECOND_NAME
 THIRD_ID, THIRD_NAME = "DEMO-C", "测试丙"
 RUNNING = "AI 测量进行中（服务器推理）"
 QUEUED = "AI 排队中（还没发给服务器）"
+DONE = "AI 标注已完成（点击查看）"
 UNREACHABLE = "无法连接 Spinodyne 服务 (http://127.0.0.1:25025)：连接被拒绝。"
 
 
@@ -143,11 +144,12 @@ def check_marker_follows_the_right_patient(window, catalog):
     assert exam_a.toolTip(0) == RUNNING
     assert window._ai_jobs[0]["series_dir"] == series_a
 
-    # 运行期间亮暗交替。
+    # 运行期间 12 帧余弦渐变呼吸闪烁。
     bright = patient_a.icon(0).cacheKey()
     window._blink_ai_markers()
     assert patient_a.icon(0).cacheKey() != bright and exam_a.icon(0).cacheKey() != bright
-    window._blink_ai_markers()
+    for _ in range(11):
+        window._blink_ai_markers()
     assert patient_a.icon(0).cacheKey() == bright and exam_a.icon(0).cacheKey() == bright
 
     # 切到另一位患者：任务继续，标记留在原来那位患者上。
@@ -170,44 +172,48 @@ def check_marker_follows_the_right_patient(window, catalog):
     exam_b = features._exam_item(window, SECOND_ID)
     assert marked(patient_a) and marked(exam_a) and not marked(patient_b) and not marked(exam_b)
 
-    # 在另一位患者身上时完成：标记清除，弹窗说明是哪位患者完成了。
+    # 在另一位患者身上时完成：左下角跳出自动渐隐浮窗（非传统弹窗），且患者姓名列继续保留渐变闪烁红点！
     panel._ai_cache.results[series_a] = result_a
     end_job(worker, result_a)
-    assert not (marked(patient_a) or marked(exam_a))
-    assert FIRST_NAME in patient_a.toolTip(0) and RUNNING not in patient_a.toolTip(0)
-    assert exam_a.toolTip(0) == ""
-    assert not window._ai_marker_timer.isActive() and window._ai_jobs == []
+    assert marked(patient_a) and marked(exam_a)
+    assert patient_a.toolTip(0).endswith(DONE) and FIRST_NAME in patient_a.toolTip(0)
+    assert exam_a.toolTip(0) == DONE
+    assert window._ai_marker_timer.isActive() and window._ai_jobs == []
+    assert len(window._ai_unread_done) == 1
     assert not panel._ai_workers
     assert panel.ai_run_button.text() == "服务器 AI 预勾画"
     assert panel.ai_run_button.toolTip() == panel._ai_run_tip
     box = window._ai_done_box
-    assert box is not None and box.isVisible() and not box.isModal()
-    # 出现时不抢键盘焦点，正在输入的文字不会打进弹窗。
+    assert box is not None and box.isVisible() and not isinstance(box, QMessageBox)
+    assert box.x() <= 30                                 # 锚定在主窗口左下角
     assert box.testAttribute(Qt.WA_ShowWithoutActivating)
-    assert box.windowTitle() == "AI 测量完成"
     assert box.text() == f"{FIRST_NAME}（{exam_a.text(0)}）的 AI 测量已完成。", box.text()
     assert SECOND_NAME not in box.text()
-    assert button_texts(box) == ["查看", "知道了"]
+    assert button_texts(box) == ["查看", "×"]
 
-    # 点「查看」：回到那次检查，并自动显示 AI 标注。
+    # 模拟过段时间左下角浮窗自动消失：浮窗隐藏后，患者姓名列的渐变闪烁红点依然保留！
+    box._fading_out = True
+    box._on_fade_finished()
+    assert not box.isVisible()
+    assert marked(patient_a) and marked(exam_a) and window._ai_marker_timer.isActive()
+
+    # 点开那次检查（或通过浮窗「查看」跳转）：未读红点清除，并自动打开 AI 标注叠加显示。
     window._canvases["sagittal"].set_ai_overlay_visible(False)
     assert not window.ai_overlay_button.isChecked()
-    next(button for button in box.buttons() if button.text() == "查看").click()
-    assert not box.isVisible()
-    base._wait(lambda: window._exam_item is exam_a and not window._load_requests
-               and window._volumes.get("sagittal") is not None)
+    features._open(window, exam_a)
+    assert not (marked(patient_a) or marked(exam_a))
+    assert not window._ai_marker_timer.isActive()
     assert window._volumes["sagittal"].series_dir == series_a
     assert window.ai_overlay_button.isChecked() and sag._ai_overlay_visible
     assert window._ai_reveal is None
 
 
 def check_staying_on_the_same_patient(window):
-    """一直停在原患者身上：同样有弹窗，但没有「查看」按钮。"""
+    """一直停在原患者身上：左下角跳出轻提示（无「查看」按钮），渐变红点在确认操作后清除。"""
     panel = window.measurement_panel
     exam_a = features._exam_item(window, FIRST_ID)
     features._open(window, exam_a)
     sag = window._canvases["sagittal"]
-    series_a = sag._vol.series_dir
     result = fake_result(sag._vol)
     with patch("app.measurement_panel.QMessageBox.question", return_value=QMessageBox.Yes) as question:
         worker = start_ai(window)
@@ -216,10 +222,13 @@ def check_staying_on_the_same_patient(window):
         window._ai_done_box.close()
         end_job(worker, result)
     assert window._ai_done_box.isVisible() and FIRST_NAME in window._ai_done_box.text()
-    assert button_texts(window._ai_done_box) == ["知道了"]
+    assert button_texts(window._ai_done_box) == ["×"]
     assert window.ai_overlay_button.isChecked() and sag._ai_overlay_visible
     assert panel.ai_run_button.toolTip() == panel._ai_run_tip
-    assert not marked(features._patient_item(window, FIRST_ID))
+    patient_item = features._patient_item(window, FIRST_ID)
+    assert marked(patient_item)
+    window._acknowledge_current_ai_unread()
+    assert not marked(patient_item) and not window._ai_marker_timer.isActive()
 
 
 def check_failure_and_cancel(window):
@@ -293,9 +302,11 @@ def check_returning_during_a_job(window):
     result = fake_result(sag._vol)
     panel._ai_cache.results[series_a] = result
     end_job(worker, result)
-    # 完成时正停在这位患者上：照常自动显示 AI 标注，弹窗里不需要「查看」按钮。
+    # 完成时正停在这位患者上：照常自动显示 AI 标注，左下角提示不需要「查看」按钮。
     assert window.ai_overlay_button.isChecked() and sag._ai_overlay_visible
-    assert FIRST_NAME in window._ai_done_box.text() and button_texts(window._ai_done_box) == ["知道了"]
+    assert FIRST_NAME in window._ai_done_box.text() and button_texts(window._ai_done_box) == ["×"]
+    assert marked(features._patient_item(window, FIRST_ID))
+    window._acknowledge_current_ai_unread()
     assert not marked(features._patient_item(window, FIRST_ID))
 
 
@@ -325,9 +336,12 @@ def check_anonymized_display(window):
     assert box.text() == f"匿名患者（{exam_b.text(0)}）的 AI 测量已完成。", box.text()
     assert SECOND_NAME not in box.text() and SECOND_ID not in box.informativeText()
 
-    # 弹窗还开着时关闭匿名显示：改回真实姓名。
+    # 弹窗还开着时关闭匿名显示：改回真实姓名，且点「查看」后清除未读红点。
     window.anon_button.click()
     assert SECOND_NAME in box.text() and "匿名患者" not in box.text()
+    next(button for button in box.buttons() if button.text() == "查看").click()
+    base._wait(lambda: window._exam_item is exam_b and not window._load_requests)
+    assert not marked(patient_b)
 
 
 def check_closing_stops_the_marker(window):
@@ -400,27 +414,32 @@ def check_local_queue(window):
     assert "另有 2 个 AI 任务在排队或运行" in panel.ai_status_label.text()
     assert window._ai_done_box is popup and (popup is None or not popup.isVisible())
 
-    # A 完成：弹窗说明是 A；C 这时才发给服务器，标记从「排队」变成「进行中」。
+    # A 完成：左下角浮窗说明是 A，A 保留未读渐变红点；C 这时才发给服务器，标记从「排队」变成「进行中」。
     result_a = fake_result(vol_a)
     panel._ai_cache.results[vol_a.series_dir] = result_a
     end_job(worker_a, result_a)
     assert window._ai_done_box.isVisible() and FIRST_NAME in window._ai_done_box.text()
-    assert button_texts(window._ai_done_box) == ["查看", "知道了"]
+    assert button_texts(window._ai_done_box) == ["查看", "×"]
     worker_c = next(iter(panel._ai_workers), None)
     assert isinstance(worker_c, FakeWorker) and worker_c is not worker_a
     worker_c.progress.emit("服务器推理中：测试")
     assert worker_c.vol.series_dir == series_c and panel._ai_queue == []
-    assert not marked(patient_a) and patient_c.toolTip(0).endswith(RUNNING)
+    assert marked(patient_a) and patient_a.toolTip(0).endswith(DONE)
+    assert patient_c.toolTip(0).endswith(RUNNING)
     assert exam_c.toolTip(0) == RUNNING
     assert len(window._ai_jobs) == 1 and window._ai_marker_timer.isActive()
 
-    # C 完成：只剩它一个任务，弹窗、标记、计时器都收尾。
+    # C 完成：左下角浮窗切换为 C，A 和 C 在被点开查看前继续保留渐变呼吸红点；点开查看后清除。
     result_c = fake_result(vol_c)
     panel._ai_cache.results[series_c] = result_c
     end_job(worker_c, result_c)
     assert THIRD_NAME in window._ai_done_box.text()
-    assert not (marked(patient_a) or marked(patient_b) or marked(patient_c))
     assert not panel._ai_workers and window._ai_jobs == []
+    assert marked(patient_a) and marked(patient_c) and window._ai_marker_timer.isActive()
+    features._open(window, exam_a)
+    assert not marked(patient_a) and marked(patient_c)
+    features._open(window, exam_c)
+    assert not (marked(patient_a) or marked(patient_b) or marked(patient_c))
     assert not window._ai_marker_timer.isActive()
 
     # 因单个任务自身的原因失败（例如超时）：队列照常继续，下一位自动开始。

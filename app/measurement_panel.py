@@ -21,8 +21,11 @@ from app.privacy import HIDDEN, PrivacyButton, PrivacyLabel, PrivacyLineEdit
 from app.spinodyne_dialog import (
     SpinodyneMetricsDialog, SpinodyneSettingsDialog, SpinodyneWorker,
 )
+from app.training_dataset_dialog import (
+    DatasetVolumeSyncWorker, TrainingDatasetDialog, read_dataset_stats,
+)
 from app.viewer import SliceCanvas
-from spine_reader.config import save_measurement_location
+from spine_reader.config import DATA_ROOT, save_measurement_location, training_dataset_settings
 from spine_reader.exam_series import discover_exam_series, is_original_sagittal_t2
 from spine_reader.load import load_series
 from spine_reader.measurements import MeasurementStore, measure_mask
@@ -557,11 +560,12 @@ class MeasurementPanel(QWidget):
     ai_idle = Signal()
     AI_MAX_ACTIVE = 3
 
-    def __init__(self, parent=None, *, store=None, rater=""):
+    def __init__(self, parent=None, *, store=None, rater="", data_root=None):
         super().__init__(parent)
         self._anonymized = False
         self.setObjectName("measurementPanel")
         self.store = store if store is not None else MeasurementStore()
+        self.data_root = data_root
         self.volume = None
         self.exam = {}
         self.patient = {}
@@ -577,6 +581,7 @@ class MeasurementPanel(QWidget):
         self._ai_cache = SpinodyneCache()
         self._ai_cached: SpinodyneCachedResult | None = None
         self._ai_workers = {}
+        self._dataset_workers: set[DatasetVolumeSyncWorker] = set()
         self._ai_assisted = False
         self._ai_queue = []
         self._ai_closing = False
@@ -623,6 +628,15 @@ class MeasurementPanel(QWidget):
         self.zero_button.setToolTip("本次研究末访确认突出物已完全重吸收时使用。"
                                     "需核对同一患者的早期原片及节段，保存该节段体积为 0 mm³。")
         self.zero_button.clicked.connect(self._save_zero)
+        self.dataset_badge = QLabel()
+        self.dataset_status_label = _label()
+        self.dataset_status_label.setProperty("tone", "muted")
+        self.dataset_settings_button = PrivacyButton(
+            "开启自动存为 AI 训练数据…",
+            anonymous_tip="把平时画的突出物自动存成 AI 训练数据。",
+        )
+        self.dataset_settings_button.setMinimumHeight(34)
+        self.dataset_settings_button.clicked.connect(self._open_dataset_settings)
         self.roi_poly_button = QPushButton("圈选 ROI")
         self.roi_poly_button.setCheckable(True)
         self.roi_poly_button.setToolTip("圈选要测灰度的区域。逐点点击后按回车，或按住左键沿边缘圈一圈。再次点击退出。")
@@ -696,6 +710,22 @@ class MeasurementPanel(QWidget):
         tools_layout.addWidget(divider)
         tools_layout.addWidget(self.zero_button)
 
+        self.dataset_card = QFrame()
+        self.dataset_card.setProperty("card", True)
+        ds_layout = QVBoxLayout(self.dataset_card)
+        ds_layout.setContentsMargins(11, 10, 11, 10)
+        ds_layout.setSpacing(7)
+        ds_head = QHBoxLayout()
+        ds_title = QLabel("顺手积累 AI 训练数据")
+        ds_title.setProperty("role", "section")
+        ds_head.addWidget(ds_title)
+        ds_head.addStretch(1)
+        ds_head.addWidget(self.dataset_badge)
+        ds_layout.addLayout(ds_head)
+        ds_layout.addWidget(self.dataset_status_label)
+        ds_layout.addWidget(self.dataset_settings_button)
+        self._refresh_dataset_button_tip()
+
         self.roi_card = QFrame()
         self.roi_card.setProperty("card", True)
         roi_layout = QVBoxLayout(self.roi_card)
@@ -766,6 +796,7 @@ class MeasurementPanel(QWidget):
         self._tool_sections = QVBoxLayout()
         self._tool_sections.setSpacing(10)
         self._tool_sections.addWidget(tools_card)
+        self._tool_sections.addWidget(self.dataset_card)
         self._tool_sections.addWidget(self.ai_card)
         self._tool_sections.addWidget(self.roi_card)
         layout.addLayout(self._tool_sections)
@@ -800,10 +831,14 @@ class MeasurementPanel(QWidget):
         self.ai_status_label.set_anonymized(enabled)
         self.rater.set_anonymized(enabled)
         self.save_path_button.set_anonymized(enabled)
+        self.dataset_status_label.set_anonymized(enabled)
+        self.dataset_settings_button.set_anonymized(enabled)
         self._update_history_privacy()
         if self._ai_metrics_dialog is not None:
             self._ai_metrics_dialog.set_anonymized(enabled)
         for dialog in self.findChildren(PriorEvidenceDialog):
+            dialog.set_anonymized(enabled)
+        for dialog in self.findChildren(TrainingDatasetDialog):
             dialog.set_anonymized(enabled)
 
     def _update_history_privacy(self):
@@ -1098,7 +1133,8 @@ class MeasurementPanel(QWidget):
         self._fill_ai_slots()
         if not self._ai_workers:
             self._ai_service_error_reported = False
-            self.ai_idle.emit()
+            if not self._dataset_workers:
+                self.ai_idle.emit()
 
     def _apply_ai_mask_to_canvas(self, cached: SpinodyneCachedResult):
         if self.volume is None or self.mask is None:
@@ -1199,12 +1235,169 @@ class MeasurementPanel(QWidget):
             self._refresh()
             self.note.setText(f"AI 设置已更新，结果保存目录：{self._ai_cache.root}")
 
+    def _refresh_dataset_button_tip(self):
+        cfg = training_dataset_settings()
+        stats = read_dataset_stats(cfg["dataset_root"])
+        cases = stats["cases"]
+        patients = stats["patients"]
+        if cfg.get("configured") and cfg.get("auto_sync"):
+            self.dataset_badge.setText("● 自动保存中")
+            self.dataset_badge.setStyleSheet(
+                "background: #DCFCE7; color: #166534; border: 1px solid #86EFAC; "
+                "border-radius: 9px; padding: 2px 8px; font-size: 11px; font-weight: 700;"
+            )
+            self.dataset_status_label.setText(
+                f"已存好 {cases} 例（{patients} 位病人）· 点「保存记录」会自动存一份"
+            )
+            self.dataset_settings_button.setText(f"设置 / 同步 AI 训练数据（已存 {cases} 例）…")
+            self.dataset_settings_button.setProperty("role", "accent")
+            self.dataset_settings_button.setToolTip(
+                f"当前已开启自动存为 AI 训练数据（已存 {cases} 例 / {patients} 位病人）。\n"
+                f"保存文件夹：{cfg.get('dataset_root')}"
+            )
+        elif cfg.get("configured"):
+            self.dataset_badge.setText("手动导出")
+            self.dataset_badge.setStyleSheet(
+                "background: #E0F2FE; color: #075985; border: 1px solid #7DD3FC; "
+                "border-radius: 9px; padding: 2px 8px; font-size: 11px; font-weight: 700;"
+            )
+            self.dataset_status_label.setText(
+                f"已存好 {cases} 例（{patients} 位病人）· 平时不自动存，点下方可手动同步"
+            )
+            self.dataset_settings_button.setText(f"手动同步 / 设置 AI 训练数据（已存 {cases} 例）…")
+            self.dataset_settings_button.setProperty("role", "accent")
+            self.dataset_settings_button.setToolTip(
+                f"当前为手动导出模式（已存 {cases} 例 / {patients} 位病人）。\n"
+                f"保存文件夹：{cfg.get('dataset_root')}"
+            )
+        else:
+            self.dataset_badge.setText("待开启")
+            self.dataset_badge.setStyleSheet(
+                "background: #FEF3C7; color: #92400E; border: 1px solid #FDE68A; "
+                "border-radius: 9px; padding: 2px 8px; font-size: 11px; font-weight: 700;"
+            )
+            hint = f"（目录已有 {cases} 例）" if cases else ""
+            self.dataset_status_label.setText(
+                f"开启后，平时画的突出物会自动顺手存成一份 AI 训练数据{hint}"
+            )
+            self.dataset_settings_button.setText("开启自动存为 AI 训练数据…")
+            self.dataset_settings_button.setProperty("role", "primary")
+            self.dataset_settings_button.setToolTip(
+                "点此设好文件夹，以后每次点「保存记录」就会自动帮你攒下一份 AI 训练数据。"
+            )
+        self.dataset_settings_button.style().unpolish(self.dataset_settings_button)
+        self.dataset_settings_button.style().polish(self.dataset_settings_button)
+
+    def _open_dataset_settings(self):
+        dlg = TrainingDatasetDialog(
+            self.store,
+            data_root=self.data_root or DATA_ROOT,
+            spinodyne_cache=self._ai_cache,
+            anonymized=self._anonymized,
+            parent=self,
+        )
+        accepted = dlg.exec() == QDialog.Accepted
+        report = dlg.last_report
+        dlg.deleteLater()
+        if accepted:
+            self._refresh_dataset_button_tip()
+            cfg = training_dataset_settings()
+            stats = read_dataset_stats(cfg["dataset_root"])
+            cases = report.total_cases if report is not None else stats["cases"]
+            patients = report.total_patients if report is not None else stats["patients"]
+            if cfg.get("auto_sync"):
+                summary = f"当前已存好 {cases} 例（{patients} 位病人），以后点「保存记录」会自动存一份。"
+            else:
+                summary = f"当前已存好 {cases} 例（{patients} 位病人），已设为手动同步模式。"
+            self.note.setText(f"✓ AI 训练数据设置已生效：{summary}")
+            self.note.setToolTip(str(cfg.get("dataset_root") or ""))
+            win = self.window()
+            if hasattr(win, "show_corner_toast"):
+                win.show_corner_toast(
+                    "AI 训练数据设置已生效",
+                    summary,
+                    accent="#059669",
+                    duration_ms=4800,
+                )
+
+    def _trigger_auto_dataset_sync(self, vol):
+        if vol is None or self._ai_closing:
+            return
+        cfg = training_dataset_settings()
+        if not (cfg.get("configured") and cfg.get("auto_sync")):
+            return
+        worker = DatasetVolumeSyncWorker(
+            vol,
+            self.store,
+            data_root=self.data_root or DATA_ROOT,
+            spinodyne_cache=self._ai_cache,
+            parent=self,
+        )
+        self._dataset_workers.add(worker)
+        worker.finished_ok.connect(self._on_dataset_auto_synced)
+        worker.failed.connect(self._on_dataset_auto_failed)
+        worker.finished.connect(self._on_dataset_worker_done)
+        worker.start()
+
+    @Slot(object)
+    def _on_dataset_auto_synced(self, report):
+        if self._ai_closing:
+            return
+        self._refresh_dataset_button_tip()
+        win = self.window()
+        status_bar = win.statusBar() if hasattr(win, "statusBar") else None
+        if report.last_case_id:
+            if status_bar is not None:
+                status_bar.showMessage(
+                    f"已顺手存入 AI 训练数据：{report.last_case_id}（当前共 {report.total_cases} 例）",
+                    5000,
+                )
+            if hasattr(win, "show_corner_toast"):
+                win.show_corner_toast(
+                    f"已顺手存入 AI 训练数据（共 {report.total_cases} 例）",
+                    f"本例编号 {report.last_case_id} 已自动更新到训练文件夹。",
+                    accent="#059669",
+                    duration_ms=3600,
+                )
+        elif report.removed_cases and status_bar is not None:
+            status_bar.showMessage(
+                f"已从 AI 训练数据移除非阳性记录（当前共 {report.total_cases} 例）",
+                5000,
+            )
+
+    @Slot(str)
+    def _on_dataset_auto_failed(self, err: str):
+        if self._ai_closing:
+            return
+        win = self.window()
+        status_bar = win.statusBar() if hasattr(win, "statusBar") else None
+        if status_bar is not None:
+            status_bar.showMessage(f"训练集后台同步跳过：{err}", 6000)
+
+    @Slot()
+    def _on_dataset_worker_done(self):
+        worker = self.sender()
+        self._dataset_workers.discard(worker)
+        if worker is not None:
+            worker.deleteLater()
+        if not self._dataset_workers and not self._ai_workers:
+            self.ai_idle.emit()
+
     def stop_background_workers(self):
         self._ai_closing = True
         self._ai_queue.clear()              # 还没发给服务器的任务随窗口关闭一起放弃
         for worker in self._ai_workers:
             worker.requestInterruption()
-        return not self._ai_workers
+        for worker in list(self._dataset_workers):
+            worker.requestInterruption()
+        return not self._ai_workers and not self._dataset_workers
+
+    def closeEvent(self, event):  # noqa: N802
+        self._ai_closing = True
+        for worker in list(self._dataset_workers):
+            worker.requestInterruption()
+            worker.wait(3000)
+        super().closeEvent(event)
 
     def _populate_history(self):
         self._refs = []
@@ -1350,7 +1543,7 @@ class MeasurementPanel(QWidget):
         self.roi_undo_button.setEnabled(active and can_undo)
         if changed:
             self._tool_sections.removeWidget(self.roi_card)
-            self._tool_sections.insertWidget(0 if active else 1, self.roi_card)
+            self._tool_sections.insertWidget(0 if active else 3, self.roi_card)
             self._refresh()
 
     def clear_current_slice(self):
@@ -1504,6 +1697,7 @@ class MeasurementPanel(QWidget):
             str(saved.path), listing_error, saved.overwrite_error, saved.summary_error,
         ))))
         self._refresh()
+        self._trigger_auto_dataset_sync(self.volume)
         return True
 
     def _save_zero(self):

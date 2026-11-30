@@ -17,17 +17,18 @@ class CatalogWorker(QThread):
 
     def run(self):
         try:
-            from spine_reader import catalog
+            from spine_reader.catalog import load_catalog_module
+            from spine_reader.exam_import import get_catalog_with_exam_folder_snapshot
             from spine_reader.patient_groups import has_mr_series, mri_exam_summary
             def report_progress(i, n, name):
                 if self.isInterruptionRequested():
                     raise InterruptedError
                 self.progress.emit(i, n, name)
 
-            data = catalog.get_catalog(
+            data = get_catalog_with_exam_folder_snapshot(
                 self._root, force=self._force,
                 progress_callback=report_progress)
-            dhv = catalog.load_catalog_module()
+            dhv = load_catalog_module()
             for patient in data.get("patients", ()):
                 if self.isInterruptionRequested():
                     return

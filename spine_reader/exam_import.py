@@ -15,9 +15,12 @@ import json
 import os
 import re
 import shutil
+import tempfile
+import uuid
 from pathlib import Path
 
 from . import catalog, names
+from .file_lock import exclusive_file_lock
 
 FOLDER_CODE_RE = re.compile(r"^([A-Za-z]+)(\d+)_([^_]+)_(\d{8})(?:-\d+)?$")
 ILLEGAL_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
@@ -41,6 +44,73 @@ NAMING_TEMPLATES = (
     ("pid_name_date", "PatientID_姓名_检查日期"),
     ("custom", "自定义文件夹名称"),
 )
+
+
+class CatalogRefreshRequired(RuntimeError):
+    """The existing directory entries changed beyond what one import explains."""
+
+
+def _exam_folder_names(root: Path, mod) -> set[str]:
+    return {folder.name for folder in mod._exam_folders(root)}
+
+
+def _indexed_exam_folder_names(root: Path, index: dict) -> set[str]:
+    snapshot = index.get("exam_folder_snapshot")
+    if isinstance(snapshot, list):
+        return set(snapshot)
+
+    # Older indexes have paths for visible and skipped exams but can omit duplicates.
+    paths = [exam.get("exam_dir") for exam in index.get("skipped", ())]
+    for patient in index.get("patients", ()):
+        for exam in patient.get("exams", ()):
+            paths.extend((exam.get("exam_dir"), exam.get("supplement_exam_dir")))
+
+    folders = set()
+    for raw_path in filter(None, paths):
+        path = Path(raw_path)
+        if not path.is_relative_to(root):
+            path = path.resolve()
+        if path != root and path.is_relative_to(root):
+            folders.add(path.relative_to(root).parts[0])
+    return folders
+
+
+def _catalog_belongs_to_root(root: Path, index: dict | None, mod) -> bool:
+    return bool(
+        index and index.get("root") and Path(index["root"]).resolve() == root
+        and index.get("catalog_version") == mod.CATALOG_VERSION and isinstance(index.get("patients"), list)
+    )
+
+
+def catalog_matches_exam_folders(data_root: str | Path, catalog_data: dict | None) -> bool:
+    """Check the root's folder identities, including equal-size add/remove changes."""
+    root = Path(data_root).resolve()
+    mod = catalog.load_catalog_module()
+    return (
+        _catalog_belongs_to_root(root, catalog_data, mod)
+        and _indexed_exam_folder_names(root, catalog_data) == _exam_folder_names(root, mod)
+    )
+
+
+def get_catalog_with_exam_folder_snapshot(data_root: str | Path, *, force: bool = False, progress_callback=None) -> dict:
+    """Read a current reader index or rebuild it with an exact root folder snapshot."""
+    root = Path(data_root).resolve()
+    mod = catalog.load_catalog_module()
+    cache_file = mod.cache_path_for_root(root)
+    cached = mod.load_catalog(cache_file) if not force else None
+    folders = _exam_folder_names(root, mod)
+    if _catalog_belongs_to_root(root, cached, mod) and _indexed_exam_folder_names(root, cached) == folders:
+        return cached
+
+    for _ in range(2):
+        rebuilt = mod.build_catalog(root, progress_callback=progress_callback)
+        after_scan = _exam_folder_names(root, mod)
+        if folders == after_scan:
+            rebuilt["exam_folder_snapshot"] = sorted(after_scan)
+            rebuilt["cache_path"] = mod.save_catalog(rebuilt, cache_file)
+            return rebuilt
+        folders = after_scan
+    raise CatalogRefreshRequired("建立索引时检查目录仍在变化，请等当前文件操作结束后再刷新。")
 
 
 def pinyin_initials(text: str) -> str:
@@ -117,6 +187,51 @@ def _ascii_initials_from_dicom_name(dicom_name: str) -> str:
     return ""
 
 
+def _patient_search_options(patient: dict, indexed_exams: list[dict], patient_ids: list[str], confirmed_groups: dict) -> list[dict]:
+    """Distinguish unconfirmed homonyms by numbered folder or PatientID root."""
+    codes_by_id: dict[str, set[str]] = {}
+    for exam in indexed_exams:
+        id_root = _id_root(exam["patient_id"]).casefold()
+        if id_root and exam["code"]:
+            codes_by_id.setdefault(id_root, set()).add(exam["code"])
+
+    exams_by_identity: dict[tuple[str, str], list[dict]] = {}
+    for exam in indexed_exams:
+        id_root = _id_root(exam["patient_id"]).casefold()
+        confirmed = confirmed_groups.get(exam["study_uid"]) or {}
+        matching_codes = codes_by_id.get(id_root) or set()
+        code = exam["code"] or (next(iter(matching_codes)) if len(matching_codes) == 1 else "")
+        if confirmed.get("group"):
+            identity = ("confirmed", confirmed["group"])
+        elif code:
+            identity = ("code", code)
+        elif id_root:
+            identity = ("patient_id", id_root)
+        else:
+            identity = ("study_uid", exam["study_uid"])
+        exams_by_identity.setdefault(identity, []).append(exam)
+
+    options = []
+    for (kind, key), exams in exams_by_identity.items():
+        code = key if kind == "code" else next((exam["code"] for exam in exams if exam["code"]), "")
+        ids = patient_ids
+        if len(exams_by_identity) > 1:
+            ids = list(dict.fromkeys(exam["patient_id"] for exam in exams if exam["patient_id"]))
+        name = str(patient.get("patient_name") or (ids[0] if ids else "未知患者")).strip()
+        options.append({
+            "code": code,
+            "name": name,
+            "patient_ids": ids,
+            "exam_count": len(exams),
+            "exam_folders": [exam["folder"] for exam in exams],
+            "exam_dirs": [exam["exam_dir"] for exam in exams],
+            "study_uids": list(dict.fromkeys(exam["study_uid"] for exam in exams)),
+            "latest_date": max(exam["study_date"] for exam in exams),
+            "pinyin_initials": pinyin_initials(name),
+        })
+    return options
+
+
 def scan_root_conventions(data_root: str | Path | None, catalog_data: dict | None = None) -> dict:
     """扫描当前数据根目录的既有文件夹编号体系、重名集合与已知患者索引。"""
     max_numbers: dict[str, int] = {"P": 0, "R": 0}
@@ -124,9 +239,14 @@ def scan_root_conventions(data_root: str | Path | None, catalog_data: dict | Non
     existing_folders: dict[str, str] = {}
     by_study_uid: dict[str, dict] = {}
     patients_map: dict[str, dict] = {}
+    patient_search_options: list[dict] = []
 
     root_path = Path(data_root) if data_root else None
+    confirmed_groups = {}
     if root_path and root_path.is_dir():
+        groups_path = root_path / "dhv_patient_groups.json"
+        if groups_path.is_file():
+            confirmed_groups = json.loads(groups_path.read_text(encoding="utf-8"))
         for entry in root_path.iterdir():
             if not entry.is_dir():
                 continue
@@ -163,30 +283,29 @@ def scan_root_conventions(data_root: str | Path | None, catalog_data: dict | Non
             if pat.get("patient_id") and str(pat["patient_id"]).strip() not in pids:
                 pids.insert(0, str(pat["patient_id"]).strip())
             found_code = ""
+            indexed_exams = []
             for ex in pat.get("exams") or []:
-                folder_label = str(ex.get("exam_folder") or "").split("/")[0]
-                m = FOLDER_CODE_RE.match(folder_label)
-                code_here = f"{m.group(1).upper()}{m.group(2)}" if m else ""
-                if code_here and not found_code:
-                    found_code = code_here
-                suid = str(ex.get("study_uid") or "").strip()
-                if suid:
-                    by_study_uid[suid] = {
-                        "folder": folder_label,
-                        "exam_dir": str(ex.get("exam_dir") or ""),
-                        "code": code_here,
-                        "name": p_name,
-                        "study_date": str(ex.get("study_date") or ""),
-                    }
-                supp_uid = str(ex.get("supplement_study_uid") or "").strip()
-                if supp_uid:
-                    by_study_uid[supp_uid] = {
-                        "folder": str(ex.get("supplement_exam_folder") or folder_label),
-                        "exam_dir": str(ex.get("supplement_exam_dir") or ""),
-                        "code": code_here,
-                        "name": p_name,
-                        "study_date": str(ex.get("supplement_study_date") or ""),
-                    }
+                for prefix in ("", "supplement_"):
+                    folder = str(ex.get(f"{prefix}exam_folder") or ex.get("exam_folder") or "")
+                    folder_top = folder.split("/")[0]
+                    m = FOLDER_CODE_RE.match(folder_top)
+                    code_here = f"{m.group(1).upper()}{m.group(2)}" if m else ""
+                    suid = str(ex.get(f"{prefix}study_uid") or "").strip()
+                    if code_here and not found_code and not prefix:
+                        found_code = code_here
+                    if suid:
+                        record = {
+                            "study_uid": suid,
+                            "folder": folder if prefix else folder_top,
+                            "exam_dir": str(ex.get(f"{prefix}exam_dir") or ""),
+                            "code": code_here,
+                            "name": p_name,
+                            "study_date": str(ex.get(f"{prefix}study_date") or ""),
+                            "patient_id": str(ex.get("patient_id") or ""),
+                        }
+                        by_study_uid[suid] = record
+                        indexed_exams.append(record)
+            patient_search_options.extend(_patient_search_options(pat, indexed_exams, pids, confirmed_groups))
             map_key = f"code:{found_code}" if found_code else f"pat:{p_name}:{pids[0] if pids else ''}"
             rec = patients_map.setdefault(
                 map_key,
@@ -219,6 +338,7 @@ def scan_root_conventions(data_root: str | Path | None, catalog_data: dict | Non
         "existing_folders": existing_folders,
         "by_study_uid": by_study_uid,
         "patients": patients_list,
+        "patient_search_options": sorted(patient_search_options, key=lambda p: (p["name"], not p["code"], p["code"])),
     }
 
 
@@ -330,10 +450,12 @@ def inspect_exam_folder(
     if not series_rows:
         raise ValueError("所选文件夹（含子目录）内未检测到可读取的 DICOM 影像文件（.dcm）。")
 
-    conventions = scan_root_conventions(data_root, catalog_data)
     root_resolved = Path(data_root).resolve() if data_root and Path(data_root).exists() else (
         Path(data_root) if data_root else None
     )
+    if root_resolved and root_resolved.is_dir() and not catalog_matches_exam_folders(root_resolved, catalog_data):
+        catalog_data = get_catalog_with_exam_folder_snapshot(root_resolved)
+    conventions = scan_root_conventions(root_resolved, catalog_data)
     inside_data_root = bool(root_resolved and src_path.parent == root_resolved)
 
     # StudyInfo.dat 中文名提取（区分真 StudyInfo.dat 与普通文件夹名猜测）
@@ -378,6 +500,11 @@ def inspect_exam_folder(
         for r in series_rows
         if r.get("study_date")
     })
+    patient_id_roots = {_id_root(r.get("patient_id") or "").casefold() for r in series_rows} - {""}
+    distinct_study_uids = {str(r["study_uid"]).strip() for r in series_rows if r.get("study_uid")}
+    mixed_patient_or_study = any(len(values) > 1 for values in (
+        distinct_dicom_names, distinct_dates, patient_id_roots, distinct_study_uids,
+    ))
     total_files = sum(int(r.get("n_files") or 0) for r in series_rows)
     roles_text, has_spine_mri = _summarize_roles(roles, len(series_rows), total_files)
 
@@ -459,6 +586,7 @@ def inspect_exam_folder(
         "has_spine_mri": has_spine_mri,
         "distinct_dicom_names": distinct_dicom_names,
         "distinct_dates": distinct_dates,
+        "mixed_patient_or_study": mixed_patient_or_study,
         "duplicate_info": duplicate_info,
         "matched_patient": matched_patient,
         "match_reason": match_reason,
@@ -506,6 +634,51 @@ def _append_audit_csv(root_path: Path, row: dict) -> None:
         writer.writerow(row)
 
 
+def _prepare_patient_assignment(groups_path: Path, inspection: dict, patient: dict) -> dict | None:
+    study_uids = set(patient["study_uids"])
+    groups = json.loads(groups_path.read_text(encoding="utf-8")) if groups_path.is_file() else {}
+    if not isinstance(groups, dict):
+        raise ValueError("已有患者归属文件格式无效，无法保存这次归属。")
+    entries = [groups[uid] for uid in study_uids if uid in groups]
+    if any(not isinstance(entry, dict) or not isinstance(entry.get("group"), str) or not entry["group"] for entry in entries):
+        raise ValueError("所选患者的归属记录格式无效，无法保存这次归属。")
+    assigned_groups = {entry["group"] for entry in entries}
+    if patient.get("retain_confirmed_group") and not assigned_groups:
+        return None
+
+    study_uid = str(inspection.get("study_uid") or "").strip()
+    if not study_uid:
+        raise ValueError("该检查缺少 StudyInstanceUID，无法确认患者归属。")
+    if inspection.get("mixed_patient_or_study"):
+        raise ValueError("该文件夹内的 DICOM 姓名、PatientID、检查日期或 StudyInstanceUID 存在冲突。请拆分为单次检查后再指定患者。")
+    if inspection.get("duplicate_info") and study_uid not in study_uids:
+        raise ValueError("这次检查的 StudyInstanceUID 已归入其他患者。请先核对已有检查。")
+    if len(assigned_groups) > 1:
+        raise ValueError("所选患者的检查归属已更新，请关闭此窗口后重新选择。")
+    source_entry = groups.get(study_uid) or {}
+    if not isinstance(source_entry, dict):
+        raise ValueError("待导入检查的归属记录格式无效，无法保存这次归属。")
+    current_group = source_entry.get("group")
+    if current_group and current_group not in assigned_groups and not inspection.get("inside_data_root"):
+        raise ValueError("这次检查已归入其他患者。请重新打开导入窗口并核对。")
+    group_id = next(iter(assigned_groups)) if assigned_groups else f"import-{uuid.uuid4().hex}"
+    assignment = {"group": group_id, "display_name": patient["name"]}
+    groups.update(dict.fromkeys(study_uids | {study_uid}, assignment))
+    return groups
+
+
+def _replace_patient_assignments(groups_path: Path, groups: dict) -> None:
+    handle = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=groups_path.parent, delete=False)
+    staged = Path(handle.name)
+    try:
+        with handle:
+            json.dump(groups, handle, ensure_ascii=False, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.replace(staged, groups_path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 def execute_exam_import(
     inspection: dict,
     *,
@@ -515,6 +688,7 @@ def execute_exam_import(
     patient_code: str = "",
     patient_name: str = "",
     study_date: str = "",
+    existing_patient: dict | None = None,
 ) -> dict:
     """安全执行检查文件夹的复制、移动或原地重命名，并写入可追溯的改名记录。"""
     if mode not in ("copy", "move", "rename"):
@@ -542,6 +716,10 @@ def execute_exam_import(
     if dest_path.exists() and not (same_path and mode == "rename"):
         raise FileExistsError(f"目标文件夹已存在，未覆盖任何文件：{dest_path}")
 
+    groups_path = root_resolved / "dhv_patient_groups.json"
+    if existing_patient:
+        _prepare_patient_assignment(groups_path, inspection, existing_patient)
+
     if same_path and mode == "rename":
         action_label = "原地保持"
     elif mode == "rename":
@@ -567,7 +745,23 @@ def execute_exam_import(
 
     final_name = sanitize_token(patient_name)
     study_uid = str(inspection.get("study_uid") or "")
-    _record_confirmed_name_if_needed(root_resolved, study_uid, clean_folder, final_name)
+    grouped = False
+    if existing_patient:
+        try:
+            with exclusive_file_lock(root_resolved / ".dhv-patient-groups.lock"):
+                updated_groups = _prepare_patient_assignment(groups_path, inspection, existing_patient)
+                if updated_groups is not None:
+                    _replace_patient_assignments(groups_path, updated_groups)
+                    grouped = True
+        except (OSError, ValueError):
+            if not grouped and not same_path:
+                if mode == "copy":
+                    shutil.rmtree(dest_path)
+                else:
+                    shutil.move(str(dest_path), str(src_path))
+            raise
+    if not grouped:
+        _record_confirmed_name_if_needed(root_resolved, study_uid, clean_folder, final_name)
     try:
         _append_audit_csv(
             root_resolved,
@@ -612,11 +806,20 @@ def refresh_catalog_for_single_exam(
     """增量更新内存与磁盘缓存中的患者目录索引（仅重扫受影响的单个患者的检查文件夹，耗时 <0.2s）。"""
     root_path = Path(data_root).resolve()
     mod = catalog.load_catalog_module()
-    if not current_catalog or not isinstance(current_catalog.get("patients"), list):
-        return catalog.get_catalog(root_path, force=True)
+    if not _catalog_belongs_to_root(root_path, current_catalog, mod):
+        return get_catalog_with_exam_folder_snapshot(root_path, force=True)
 
-    target_resolved = str(Path(target_dir).resolve())
-    old_resolved = str(Path(old_dir).resolve()) if old_dir else ""
+    target_path = Path(target_dir).resolve()
+    old_path = Path(old_dir).resolve() if old_dir else None
+    target_resolved = str(target_path)
+    old_resolved = str(old_path) if old_path is not None else ""
+    expected_folders = _indexed_exam_folder_names(root_path, current_catalog)
+    if old_path is not None and old_path.parent == root_path:
+        expected_folders.discard(old_path.name)
+    if target_path != root_path and target_path.is_relative_to(root_path):
+        expected_folders.add(target_path.relative_to(root_path).parts[0])
+    if _exam_folder_names(root_path, mod) != expected_folders:
+        raise CatalogRefreshRequired("已有检查目录发生其他增删，需要重新建立索引。")
 
     # 先用临时单目录扫描拿到本次导入检查的分组身份，再把受影响的同一患者全部检查目录一并重算
     with_dirs = {Path(target_resolved)}
@@ -791,6 +994,15 @@ def refresh_catalog_for_single_exam(
     probe_names = {p["patient_name"] for p in probe_patients if p.get("patient_name")}
     probe_ids = {pid for p in probe_patients for pid in (p.get("patient_ids") or []) if pid}
 
+    def _confirmed_group_ids(patient):
+        return {
+            confirmed_groups[uid]["group"]
+            for exam in patient.get("exams", ())
+            for uid in (exam.get("study_uid"), exam.get("supplement_study_uid"))
+            if uid in confirmed_groups
+        }
+
+    probe_group_ids = set().union(*(_confirmed_group_ids(pat) for pat in probe_patients))
     for pat in current_catalog.get("patients") or []:
         pat_dirs = set()
         touches_old_or_new = False
@@ -813,6 +1025,7 @@ def refresh_catalog_for_single_exam(
         same_identity = (
             bool(pat.get("patient_name") and pat["patient_name"] in probe_names)
             or bool(set(pat.get("patient_ids") or []) & probe_ids)
+            or bool(probe_group_ids and (_confirmed_group_ids(pat) & probe_group_ids))
         )
         if touches_old_or_new or same_identity:
             with_dirs.update(pat_dirs)
@@ -823,12 +1036,14 @@ def refresh_catalog_for_single_exam(
     all_patients = kept_patients + rebuilt_patients
     all_patients.sort(key=lambda p: (p.get("patient_name") or "", p.get("patient_id") or ""))
 
-    all_exam_dirs = list(mod._exam_folders(root_path))
+    if _exam_folder_names(root_path, mod) != expected_folders:
+        raise CatalogRefreshRequired("患者索引更新期间检查目录发生变化，需要重新建立索引。")
     updated = {
         "root": str(root_path),
         "catalog_version": mod.CATALOG_VERSION,
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
-        "exam_folder_count": len(all_exam_dirs),
+        "exam_folder_count": len(expected_folders),
+        "exam_folder_snapshot": sorted(expected_folders),
         "patient_count": len(all_patients),
         "skipped": [
             s for s in (current_catalog.get("skipped") or [])

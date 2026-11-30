@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
@@ -17,7 +17,10 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPushButton,
     QRadioButton,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -32,6 +35,78 @@ from spine_reader.exam_import import (
 )
 
 
+class ExistingPatientDialog(QDialog):
+    """Search the current root's patient index and require an explicit selection."""
+
+    def __init__(self, patients: list[dict], parent=None):
+        super().__init__(parent)
+        self.selected_patient = None
+        self.patients = patients
+        self.setWindowTitle("搜索已有患者")
+        self.resize(720, 420)
+
+        layout = QVBoxLayout(self)
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("输入中文姓名、拼音首字母、P/R 编号或 PatientID")
+        self.search_edit.setAccessibleName("搜索患者")
+        self.search_edit.setClearButtonEnabled(True)
+        layout.addWidget(self.search_edit)
+
+        self.results = QTreeWidget()
+        self.results.setHeaderLabels(["编号", "姓名", "PatientID", "已有检查", "最近检查"])
+        self.results.setRootIsDecorated(False)
+        self.results.setUniformRowHeights(True)
+        self.results.setColumnWidth(0, 85)
+        self.results.setColumnWidth(1, 140)
+        self.results.setColumnWidth(2, 230)
+        layout.addWidget(self.results)
+
+        self.result_count = QLabel()
+        layout.addWidget(self.result_count)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.choose_button = buttons.button(QDialogButtonBox.Ok)
+        self.choose_button.setText("选择此患者")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        layout.addWidget(buttons)
+        self.search_edit.textChanged.connect(self._update_results)
+        self.results.itemSelectionChanged.connect(self._update_selection)
+        self.results.itemActivated.connect(self._choose)
+        buttons.accepted.connect(self._choose)
+        buttons.rejected.connect(self.reject)
+        self._update_results()
+        self.search_edit.setFocus()
+
+    def _update_results(self):
+        words = self.search_edit.text().casefold().split()
+        self.results.clear()
+        for patient in self.patients:
+            code = patient["code"]
+            ids = patient["patient_ids"]
+            searchable = " ".join([code, patient["name"], patient["pinyin_initials"], *ids, *patient["exam_folders"]]).casefold()
+            short_code = re.sub(r"^([pr])0+(?=\d)", r"\1", code.casefold())
+            if not all(word in searchable or re.sub(r"^([pr])0+(?=\d)", r"\1", word) == short_code for word in words):
+                continue
+            patient_ids = ", ".join(ids)
+            item = QTreeWidgetItem([code or "—", patient["name"], patient_ids or "—", str(patient["exam_count"]), patient["latest_date"]])
+            item.setData(0, Qt.UserRole, patient)
+            item.setToolTip(0, "\n".join(patient["exam_folders"]))
+            item.setToolTip(2, patient_ids)
+            self.results.addTopLevelItem(item)
+        count = self.results.topLevelItemCount()
+        self.result_count.setText(f"{count} 位患者。请选择一行后确认。" if count else "当前数据目录没有匹配的患者。")
+        self._update_selection()
+
+    def _update_selection(self):
+        self.choose_button.setEnabled(bool(self.results.selectedItems()))
+
+    def _choose(self):
+        items = self.results.selectedItems()
+        if items:
+            self.selected_patient = items[0].data(0, Qt.UserRole)
+            self.accept()
+
+
 class ExamImportDialog(QDialog):
     """展示自动识别出的 DICOM 患者与序列信息，支持匹配已有患者、调整编号/姓名并预览重命名结果。"""
 
@@ -41,6 +116,8 @@ class ExamImportDialog(QDialog):
         self.data_root = Path(data_root)
         self.conventions = inspection["conventions"]
         self.import_result: dict | None = None
+        self._anonymized = bool(getattr(parent, "_anonymized", False))
+        self._manual_candidate_index = -1
 
         self.setObjectName("examImportDialog")
         self.setWindowTitle("导入检查文件夹 · 自动识别与规范重命名")
@@ -134,7 +211,15 @@ class ExamImportDialog(QDialog):
             if matched is not None and cand is matched:
                 matched_idx = idx
         self.candidate_combo.setCurrentIndex(matched_idx)
-        form_layout.addRow("患者归属", self.candidate_combo)
+        candidate_row = QHBoxLayout()
+        candidate_row.addWidget(self.candidate_combo, 1)
+        self.patient_search_button = QPushButton("搜索已有患者…")
+        self.patient_search_button.setEnabled(not self._anonymized)
+        if self._anonymized:
+            self.patient_search_button.setToolTip("匿名显示已开启。关闭匿名显示后可搜索已有患者。")
+        self.patient_search_button.clicked.connect(self._search_existing_patient)
+        candidate_row.addWidget(self.patient_search_button)
+        form_layout.addRow("患者归属", candidate_row)
 
         self.match_hint = QLabel()
         self.match_hint.setWordWrap(True)
@@ -228,23 +313,61 @@ class ExamImportDialog(QDialog):
         self.date_edit.textChanged.connect(self._on_date_edited)
         self.folder_preview_edit.textChanged.connect(self._update_dest_label)
 
+    def _search_existing_patient(self):
+        if self._anonymized:
+            return
+        source = Path(self.inspection["source_dir"])
+        patients = [
+            patient for patient in self.conventions.get("patient_search_options", ())
+            if any(not Path(directory).is_relative_to(source) for directory in patient["exam_dirs"] if directory)
+        ]
+        picker = ExistingPatientDialog(patients, self)
+        if picker.exec() == QDialog.Accepted and picker.selected_patient:
+            self._set_manual_patient(picker.selected_patient)
+
+    def _set_manual_patient(self, patient: dict):
+        manual = dict(patient, selected_manually=True)
+        label = f"已指定患者：{manual['name']}"
+        detail = manual["code"] or ", ".join(manual["patient_ids"][:2])
+        if detail:
+            label += f" ({detail})"
+        with QSignalBlocker(self.candidate_combo):
+            if self._manual_candidate_index == -1:
+                self._manual_candidate_index = self.candidate_combo.count()
+                self.candidate_combo.addItem(label, manual)
+            else:
+                self.candidate_combo.setItemText(self._manual_candidate_index, label)
+                self.candidate_combo.setItemData(self._manual_candidate_index, manual)
+            self.candidate_combo.setCurrentIndex(self._manual_candidate_index)
+        self._sync_from_candidate_choice()
+
     def _sync_from_candidate_choice(self):
         cand = self.candidate_combo.currentData()
         info = self.inspection
+        manual = bool(cand and cand.get("selected_manually"))
+        self.template_combo.setEnabled(not manual)
+        self.code_edit.setReadOnly(manual)
+        self.name_edit.setReadOnly(manual)
+        if manual:
+            self.template_combo.setCurrentIndex(self.template_combo.findData("code_name_date"))
+            self.code_edit.setText(cand["code"])
+            self.name_edit.setText(cand["name"])
+            self.match_hint.setText(f"确认后归入 {cand['name']} 名下。若要更改，请重新搜索并选择患者。")
+            self._update_preview()
+            return
         if cand is not None:
-            if cand.get("code"):
-                self.code_edit.setText(cand["code"])
+            self.code_edit.setText(cand.get("code") or next_patient_code(self.conventions, self.date_edit.text()))
             if cand.get("name"):
                 self.name_edit.setText(cand["name"])
-            reason = info["match_reason"] if cand is info.get("matched_patient") and info.get("match_reason") else "已选择归入该患者名下（同患者多次随访共用同一编号）"
+            matched = info.get("matched_patient") or {}
+            reason = info.get("match_reason") if cand.get("key") == matched.get("key") else ""
+            reason = reason or "已选择归入该患者名下（同患者多次随访共用同一编号）"
             self.match_hint.setText(f"✓ {reason}")
         else:
             new_code = next_patient_code(self.conventions, self.date_edit.text())
             self.code_edit.setText(new_code)
-            if info.get("matched_patient") is not None:
-                fallback_name = info.get("studyinfo_name_cn") or info.get("dicom_name") or ""
-                if fallback_name:
-                    self.name_edit.setText(fallback_name)
+            fallback_name = info.get("studyinfo_name_cn") or info.get("dicom_name") or info.get("patient_id") or info["source_name"]
+            self.name_edit.setText(fallback_name)
             self.match_hint.setText(f"将作为新患者建档，自动顺延分配编号 {new_code}。")
         self._update_preview()
 
@@ -295,6 +418,27 @@ class ExamImportDialog(QDialog):
             return "move"
         return "copy"
 
+    def _patient_assignment(self) -> dict | None:
+        candidate = self.candidate_combo.currentData()
+        if not candidate:
+            return None
+        if candidate.get("selected_manually"):
+            return candidate
+
+        if (
+            self.template_combo.currentData() != "code_name_date"
+            or self.name_edit.text() != candidate["name"]
+            or (candidate["code"] and self.code_edit.text() != candidate["code"])
+        ):
+            return None
+        options = [
+            patient for patient in self.conventions.get("patient_search_options", ())
+            if patient["code"] == candidate["code"] and patient["name"] == candidate["name"]
+        ]
+        if len(options) == 1:
+            return dict(options[0], retain_confirmed_group=True)
+        return None
+
     def _on_accept(self):
         folder_name = sanitize_token(self.folder_preview_edit.text())
         if not folder_name:
@@ -324,6 +468,7 @@ class ExamImportDialog(QDialog):
                     patient_code=self.code_edit.text(),
                     patient_name=self.name_edit.text(),
                     study_date=normalize_date8(self.date_edit.text()),
+                    existing_patient=self._patient_assignment(),
                 )
             finally:
                 if QApplication_override:

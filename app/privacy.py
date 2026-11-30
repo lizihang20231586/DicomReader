@@ -75,14 +75,15 @@ class PrivacyLineEdit(QLineEdit):
 
 class PrivacyButton(QPushButton):
     """Buttons whose tooltips can contain local source or measurement paths."""
-    def __init__(self, text="", parent=None):
+    def __init__(self, text="", parent=None, *, anonymous_tip="更改测量记录的保存文件夹。"):
         super().__init__(text, parent)
         self._private_tip = ""
+        self._anonymous_tip = str(anonymous_tip)
         self._anonymous = False
 
     def setToolTip(self, text):
         self._private_tip = str(text)
-        super().setToolTip("更改测量记录的保存文件夹。" if self._anonymous else str(text))
+        super().setToolTip(self._anonymous_tip if self._anonymous else str(text))
 
     def set_anonymized(self, enabled):
         self._anonymous = bool(enabled)

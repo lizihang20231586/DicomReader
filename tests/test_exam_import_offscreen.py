@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import csv
+import json
 import os
+import shutil
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -14,13 +18,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pydicom
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
 import test_gui_offscreen as base
-from app.exam_import_dialog import ExamImportDialog
+from app.exam_import_dialog import ExamImportDialog, ExistingPatientDialog
 from app.main_window import MainWindow
-from spine_reader.catalog import get_catalog
-from spine_reader.exam_import import inspect_exam_folder
+from spine_reader.catalog import get_catalog, load_catalog_module
+from spine_reader.exam_import import (
+    CatalogRefreshRequired,
+    catalog_matches_exam_folders,
+    execute_exam_import,
+    get_catalog_with_exam_folder_snapshot,
+    inspect_exam_folder,
+    refresh_catalog_for_single_exam,
+)
 from spine_reader.measurements import MeasurementStore
 
 
@@ -140,13 +151,199 @@ def run(root: Path):
         QApplication.processEvents()
 
 
+def run_manual_assignment(root: Path):
+    data_root = root / "catalog"
+    data_root.mkdir(parents=True)
+    staging = root / "staging"
+    seed_exams = (
+        ("P0021", "20250513", "90000001"), ("R0088", "20240225", "90000002"),
+        ("", "20240118", "90000002-1"), ("", "20240311", "90000008"), ("", "20240312", "90000009"),
+    )
+    for code, date, pid in seed_exams:
+        exam = base._make_exam(staging / "seeds", date, False, patient_id=pid)
+        folder = f"{code + '_' if code else ''}合成同名_{date}"
+        Path(exam["exam_dir"]).rename(data_root / folder)
+
+    before = get_catalog(data_root, force=True)
+    incoming = base._make_exam(staging / "different", "20260401", False, patient_id="80000003")
+    source = Path(incoming["exam_dir"])
+    _stamp_patient(source, dicom_name="UNRELATED SYNTHETIC HEADER", patient_id="80000003")
+    inspection = inspect_exam_folder(source, data_root=data_root, catalog_data=before)
+    assert not inspection["candidates"]
+
+    anonymous_parent = QDialog()
+    anonymous_parent._anonymized = True
+    anonymous_import = ExamImportDialog(inspection, data_root, anonymous_parent)
+    assert not anonymous_import.patient_search_button.isEnabled()
+    with patch.object(ExistingPatientDialog, "exec") as open_picker:
+        anonymous_import._search_existing_patient()
+    open_picker.assert_not_called()
+
+    def choose_patient(picker: ExistingPatientDialog):
+        picker.search_edit.setText("合成同名")
+        assert picker.results.topLevelItemCount() == 4
+        assert not picker.choose_button.isEnabled()
+        picker.search_edit.setText("90000008")
+        assert picker.results.topLevelItemCount() == 1
+        assert picker.results.topLevelItem(0).text(2) == "90000008"
+        picker.search_edit.setText("r88")
+        assert picker.results.topLevelItemCount() == 1
+        assert not picker.choose_button.isEnabled()
+        picker.search_edit.setText("90000002")
+        assert picker.results.topLevelItemCount() == 1
+        item = picker.results.topLevelItem(0)
+        assert item.text(0) == "R0088"
+        picker.results.setCurrentItem(item)
+        picker.choose_button.click()
+        return picker.result()
+
+    dialog = ExamImportDialog(inspection, data_root)
+    with patch.object(ExistingPatientDialog, "exec", new=choose_patient):
+        dialog.patient_search_button.click()
+    assert dialog.name_edit.isReadOnly() and dialog.code_edit.isReadOnly()
+    assert not dialog.template_combo.isEnabled()
+    assert dialog.folder_preview_edit.text() == "R0088_合成同名_20260401"
+    with patch("spine_reader.exam_import._replace_patient_assignments", side_effect=OSError("synthetic write failure")):
+        with patch.object(QMessageBox, "critical") as warning:
+            dialog._on_accept()
+    warning.assert_called_once()
+    assert dialog.import_result is None and not (data_root / dialog.folder_preview_edit.text()).exists()
+    dialog._on_accept()
+    result = dialog.import_result
+    assert result is not None and source.is_dir()
+
+    incremental = refresh_catalog_for_single_exam(data_root, before, target_dir=result["target_dir"])
+    full = get_catalog(data_root, force=True)
+    expected_group = {"R0088_合成同名_20240225", "R0088_合成同名_20260401", "合成同名_20240118"}
+    for index in (incremental, full):
+        exam_groups = [{exam["exam_folder"] for exam in pat["exams"]} for pat in index["patients"]]
+        assert expected_group in exam_groups
+        assert {"P0021_合成同名_20250513", "合成同名_20240311", "合成同名_20240312"} in exam_groups
+
+    followup = base._make_exam(staging / "same_id", "20260501", False, patient_id="80000003")
+    followup_src = Path(followup["exam_dir"])
+    _stamp_patient(followup_src, dicom_name="UNRELATED SYNTHETIC HEADER", patient_id="80000003")
+    followup_inspection = inspect_exam_folder(followup_src, data_root=data_root, catalog_data=full)
+    followup_dialog = ExamImportDialog(followup_inspection, data_root)
+    assert followup_dialog.folder_preview_edit.text() == "R0088_合成同名_20260501"
+    followup_dialog._on_accept()
+    assert followup_dialog.import_result is not None
+    final_catalog = get_catalog(data_root, force=True)
+    exam_groups = [{exam["exam_folder"] for exam in pat["exams"]} for pat in final_catalog["patients"]]
+    assert expected_group | {"R0088_合成同名_20260501"} in exam_groups
+
+    patient = next(pat for pat in followup_inspection["conventions"]["patient_search_options"] if pat["code"] == "R0088")
+    mixed = base._make_exam(staging / "mixed", "20260901", False, patient_id="80000003")
+    other_uid = pydicom.uid.generate_uid()
+    for dcm in Path(mixed["axial"]["series_dir"]).glob("*.dcm"):
+        ds = pydicom.dcmread(dcm)
+        ds.PatientID = "80000004"
+        ds.StudyInstanceUID = other_uid
+        ds.save_as(dcm, enforce_file_format=True)
+    mixed_inspection = inspect_exam_folder(mixed["exam_dir"], data_root=data_root, catalog_data=final_catalog)
+    assert mixed_inspection["mixed_patient_or_study"]
+    mixed_folder = "R0088_合成同名_20260901"
+    try:
+        execute_exam_import(mixed_inspection, data_root=data_root, target_folder_name=mixed_folder, existing_patient=patient)
+    except ValueError as exc:
+        assert "StudyInstanceUID" in str(exc)
+    else:
+        raise AssertionError("A folder containing different StudyInstanceUID and PatientID was assigned")
+    assert not (data_root / mixed_folder).exists()
+
+    pending = []
+    for date in ("20261001", "20261101"):
+        exam = base._make_exam(staging / "parallel", date, False, patient_id="80000003")
+        pending.append(inspect_exam_folder(exam["exam_dir"], data_root=data_root, catalog_data=final_catalog))
+    sources = {Path(inspection["source_dir"]) for inspection in pending}
+    copytree = shutil.copytree
+    copying = Barrier(2, timeout=10)
+
+    def synchronized_copy(src, dst, *args, **kwargs):
+        if Path(src) in sources:
+            copying.wait()
+        return copytree(src, dst, *args, **kwargs)
+
+    def import_followup(inspection):
+        return execute_exam_import(
+            inspection, data_root=data_root, target_folder_name=f"R0088_合成同名_{inspection['study_date']}",
+            existing_patient=patient,
+        )
+
+    with patch("spine_reader.exam_import.shutil.copytree", side_effect=synchronized_copy):
+        with ThreadPoolExecutor(max_workers=2) as threads:
+            parallel_results = list(threads.map(import_followup, pending))
+    assignments = json.loads((data_root / "dhv_patient_groups.json").read_text(encoding="utf-8"))
+    assert {assignments[result["study_uid"]]["group"] for result in parallel_results} == {
+        assignments[patient["study_uids"][0]]["group"],
+    }
+
+
+def run_catalog_folder_changes(root: Path):
+    data_root = root / "catalog"
+    data_root.mkdir(parents=True)
+    staging = root / "staging"
+
+    def add_exam(code, name, date, patient_id, *, install=True):
+        exam = base._make_exam(staging / code, date, False, patient_id=patient_id)
+        source = Path(exam["exam_dir"])
+        return source.rename(data_root / f"{code}_{name}_{date}") if install else source
+
+    add_exam("P0101", "合成甲", "20250501", "81100001")
+    old_folder = add_exam("P0102", "合成乙", "20250503", "81100002")
+    old_index = get_catalog(data_root, force=True)
+    assert catalog_matches_exam_folders(data_root, old_index)
+    old_folder.rename(staging / "removed")
+    add_exam("P0103", "合成丙", "20260101", "81100003")
+    assert get_catalog(data_root)["patient_count"] == old_index["patient_count"]
+    assert not catalog_matches_exam_folders(data_root, old_index)
+
+    incoming = add_exam("P0104", "合成丁", "20260301", "81100004", install=False)
+    inspected = inspect_exam_folder(incoming, data_root=data_root, catalog_data=old_index)
+    options = inspected["conventions"]["patient_search_options"]
+    assert {option["code"] for option in options} == {"P0101", "P0103"}
+    refreshed = get_catalog_with_exam_folder_snapshot(data_root)
+
+    add_exam("P0105", "合成戊", "20260401", "81100005")
+    add_exam("P0106", "合成己", "20260402", "81100006")
+    imported = execute_exam_import(inspected, data_root=data_root, target_folder_name="P0104_合成丁_20260301")
+    try:
+        refresh_catalog_for_single_exam(data_root, refreshed, target_dir=imported["target_dir"])
+    except CatalogRefreshRequired:
+        pass
+    else:
+        raise AssertionError("Incremental refresh ignored newly added exam folders")
+    mod = load_catalog_module()
+    on_disk = mod.load_catalog(mod.cache_path_for_root(data_root))
+    assert on_disk["exam_folder_snapshot"] == refreshed["exam_folder_snapshot"]
+
+    rebuilt = get_catalog_with_exam_folder_snapshot(data_root)
+    assert rebuilt["exam_folder_count"] == rebuilt["patient_count"] == 5
+    final_inspection = inspect_exam_folder(incoming, data_root=data_root, catalog_data=rebuilt)
+    codes = {option["code"] for option in final_inspection["conventions"]["patient_search_options"]}
+    assert codes == {"P0101", "P0103", "P0104", "P0105", "P0106"}
+
+    shutil.copytree(data_root / "P0101_合成甲_20250501", data_root / "P0101_合成甲_20250501-2")
+    prior_cache = get_catalog(data_root, force=True)
+    assert not catalog_matches_exam_folders(data_root, prior_cache)
+    with_duplicate = get_catalog_with_exam_folder_snapshot(data_root)
+    assert with_duplicate["exam_folder_count"] == 6 and with_duplicate["patient_count"] == 5
+    with patch.object(mod, "build_catalog", side_effect=AssertionError("a valid duplicate cache triggered a rebuild")):
+        assert get_catalog_with_exam_folder_snapshot(data_root)["exam_folder_snapshot"] == with_duplicate["exam_folder_snapshot"]
+
+
 def main():
     app = QApplication.instance() or QApplication(sys.argv)
     with tempfile.TemporaryDirectory() as tmp:
         from app.remote_control import GuiRemoteServer
-        with patch.object(GuiRemoteServer, "start"), patch.object(GuiRemoteServer, "stop"):
+        with (
+            patch.object(GuiRemoteServer, "start"), patch.object(GuiRemoteServer, "stop"),
+            patch.dict(os.environ, {"DHV_CACHE_DIR": str(Path(tmp) / "cache")}),
+        ):
             run(Path(tmp))
-    print("Single exam DICOM auto-recognition, smart rename (existing/new P/R/in-place), incremental catalog and auto-open passed")
+            run_manual_assignment(Path(tmp) / "manual")
+            run_catalog_folder_changes(Path(tmp) / "folder-changes")
+    print("Single exam import, manual patient search and assignment, incremental catalog and auto-open passed")
 
 
 if __name__ == "__main__":
