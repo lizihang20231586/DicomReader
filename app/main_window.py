@@ -164,6 +164,12 @@ class MainWindow(QMainWindow):
         force_btn.setProperty("role", "quiet")
         browse_btn.setToolTip("选择存放 DICOM 影像的文件夹。")
         self.import_exam_btn.setToolTip("选择单个 DICOM 检查文件夹，自动识别患者与腰椎序列并按规范重命名后加入当前数据根目录。")
+        self.import_ai_btn = QPushButton(ui_icon("folder", size=18), "导入 AI 预标注…")
+        self.import_ai_btn.setProperty("role", "accent")
+        self.import_ai_btn.setObjectName("importAiButton")
+        self.import_ai_btn.setToolTip(
+            "把 MONAI Label 等外部 AI 产出的分割标签（.nii.gz）导入为 AI 标注叠加层。\n"
+            "不会修改原始影像，也不会覆盖医生已有的勾画；仍需医生修订后「记入结果表」才算定稿。")
         refresh_btn.setToolTip("重新读取这个目录的检查列表，优先使用有效索引。")
         force_btn.setToolTip("从头扫描目录。替换了原有片子或刷新后仍找不到检查时可用。")
         brand_row = QWidget()
@@ -184,7 +190,8 @@ class MainWindow(QMainWindow):
         data_toolbar.addSeparator()
         data_label = QLabel("数据根目录")
         data_label.setProperty("tone", "muted")
-        for widget in (data_label, self.root_edit, browse_btn, self.import_exam_btn, refresh_btn, force_btn):
+        for widget in (data_label, self.root_edit, browse_btn, self.import_exam_btn,
+                       self.import_ai_btn, refresh_btn, force_btn):
             data_toolbar.addWidget(widget)
         data_toolbar.addSeparator()
         self.derived_button = QPushButton(ui_icon("coronal", size=18), "生成冠状位")
@@ -273,6 +280,7 @@ class MainWindow(QMainWindow):
         self.results_btn.clicked.connect(self._show_results)
         browse_btn.clicked.connect(self._browse_root)
         self.import_exam_btn.clicked.connect(self._begin_exam_import)
+        self.import_ai_btn.clicked.connect(self._begin_monailabel_import)
         refresh_btn.clicked.connect(lambda: self._start_catalog(self.root_edit.text().strip()))
         force_btn.clicked.connect(lambda: self._start_catalog(self.root_edit.text().strip(), force=True))
         self.auto_wl_btn.clicked.connect(lambda: self.canvas.auto_window_percentile())
@@ -681,6 +689,22 @@ class MainWindow(QMainWindow):
         self._render_catalog(updated_catalog)
         self._finish_exam_import(result)
         return result
+
+    def _begin_monailabel_import(self):
+        """打开「导入 AI 预标注」对话框，把外部 AI 分割结果回流为叠加层。"""
+        from app.monailabel_import_dialog import MonaiLabelImportDialog
+
+        root = self.root_edit.text().strip() or self._root
+        if not root or not Path(root).is_dir():
+            QMessageBox.information(self, "导入 AI 预标注", "请先选择有效的数据根目录。")
+            return
+        dialog = MonaiLabelImportDialog(root, catalog_data=self._catalog, parent=self)
+        dialog.exec()
+        if dialog.imported_count:
+            self.statusBar().showMessage(
+                f"已导入 {dialog.imported_count} 个 AI 预标注 · 打开对应检查后点「AI标注」查看叠加层",
+                10000,
+            )
 
     def _finish_exam_import(self, result: dict):
         message = f"已完成{result['action_label']}：{result['target_folder']}"
