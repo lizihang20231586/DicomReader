@@ -8,6 +8,8 @@ __pycache__/
 
 # 本地个人配置（可能含本机路径与推理服务 Token，切勿上传；仅保留 config.example.json）
 config.json
+# 本机 MCP 客户端配置（含本机绝对路径，各人安装目录不同）
+.mcp.json
 
 # 运行日志、测量记录、训练数据集、导出文件与本地影像目录（严禁上传患者隐私 PHI）
 outputs/
