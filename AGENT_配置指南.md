@@ -147,6 +147,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\make_shortcut.ps1
 .\.venv\Scripts\python.exe cli.py gui screenshot --out outputs\snap.png
 ```
 
+### 外部 AI 标注服务（MONAI Label，可选）
+
+若用户需要用 MONAI Label 等外部分割服务产出预标注来扩充训练集，**先读
+[MONAI_Label_服务器部署.md](MONAI_Label_服务器部署.md)**，里面记录了服务器端部署结果、
+三个必踩的坑（PyTorch 的 CUDA 版本对齐、PATH 缺失导致 exit 127、SAM2 拉取外网权重致启动失败）、
+实例迁移后的恢复步骤与训练时的患者级防泄漏约束。
+
+外部标签回流到阅片器有两条路径，核心逻辑同为 `spine_reader/monailabel_import.py`：
+- **图形界面（推荐给无命令行基础的医生）**：工具栏 **`导入 AI 预标注…`** → 选标签文件夹 → 看预览表 → 点导入；
+- **命令行（批量/自动化）**：`python scripts/import_monailabel_labels.py --labels-dir <标签目录> --dry-run`。
+
+回流产物只写入独立 AI 缓存库，不触碰 `data_root`，也不会覆盖医生勾画；
+训练集准入仍以医生「记入结果表」定稿为唯一真相源。
+
 ---
 
 ## 6. 交付给用户的话术模板

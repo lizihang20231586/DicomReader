@@ -10,6 +10,7 @@ __pycache__/
 config.json
 # 本机 MCP 客户端配置（含本机绝对路径，各人安装目录不同）
 .mcp.json
+.codex/
 
 # 运行日志、测量记录、训练数据集、导出文件与本地影像目录（严禁上传患者隐私 PHI）
 outputs/
